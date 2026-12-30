@@ -1,0 +1,14 @@
+-- Master schema entry point.
+-- Load the shared tables first, then the feature-specific tables.
+-- Example (psql): \i database/schema.sql is not supported directly;
+-- run: python scripts/apply_schema.py  (or concatenate files in order).
+--
+-- Order:
+--   1. shared/*.sql  (users, workspaces, projects, websites, domains, urls,
+--                    pages, links, crawl_history, keywords, data_sources,
+--                    data_freshness)
+--   2. features/*.sql (site_audit, site_explorer, backlinks,
+--                      keywords_explorer, rank_tracker, content_explorer,
+--                      traffic_explorer, brand_radar, web_analytics,
+--                      bot_analytics, gsc_insights, local_seo, social_media,
+--                      ai_content, reports, admin)

@@ -1,0 +1,1572 @@
+"""Module 01 application services."""
+from __future__ import annotations
+
+import asyncio
+import csv
+import io
+import json
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from typing import Any
+
+from modules.module_01_keyword_research.cannibalization.analysis import detect_cannibalization
+from modules.module_01_keyword_research.personal_keyword_difficulty.analysis import calculate_personal_kd
+from modules.module_01_keyword_research.shared_services.repository import ModuleRepositoryError, get_module_repository
+from modules.module_01_keyword_research.shared_services.geo import generate_grid
+from modules.module_01_keyword_research.shared_services.integrations import (
+    ai_source_available,
+    gsc_source_available,
+    integration_status,
+    maps_source_available,
+    ranking_source_available,
+)
+from modules.module_01_keyword_research.shared_services.metrics import (
+    alert_side,
+    ctr,
+    hidden_query_gap,
+    ranking_distribution,
+    share_of_voice,
+    top_ten_coverage,
+    weighted_average_position,
+    weighted_visibility,
+)
+from modules.module_01_keyword_research.shared_services.crawler_adapter import get_crawler_adapter
+from modules.module_01_keyword_research.shared_services.serpapi import (
+    SerpApiError,
+    find_domain_ranking,
+    location_for,
+    search_google,
+)
+from modules.module_01_keyword_research.keywords_explorer.metric_filters import matches_metric_filters
+from modules.module_01_keyword_research.keywords_explorer.related_keywords import find_related_keywords
+from modules.module_01_keyword_research.keywords_explorer.repository import get_keyword_repository
+from modules.module_01_keyword_research.keywords_explorer.service import (
+    _public_keyword,
+    get_keywords_explorer_service,
+)
+from modules.module_01_keyword_research.keywords_explorer.text_utils import (
+    content_tokens,
+    distinctive_seed_tokens,
+    distinctive_token_overlap,
+    expand_seed_tokens,
+    normalize_domain,
+    normalize_keyword,
+    phrase_matches,
+    seed_keyword_matches,
+    seed_token_overlap,
+    seed_tokens_match,
+    tokenize,
+)
+
+
+class Module01Error(ValueError):
+    """Raised for invalid Module 01 input."""
+
+
+FORBIDDEN_IMPORT_SOURCES = {"", "google", "invented", "fake", "demo", "sample"}
+
+
+def require_import_source(source: str | None) -> str:
+    label = (source or "").strip()
+    if label.lower() in FORBIDDEN_IMPORT_SOURCES:
+        raise Module01Error("Imported observations require an explicit non-fabricated source label")
+    return label
+
+
+def _in_range(value: str | None, start: str | None, end: str | None) -> bool:
+    if not value:
+        return True
+    day = str(value)[:10]
+    if start and day < start:
+        return False
+    if end and day > end:
+        return False
+    return True
+
+
+def _merge_keywords(*groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    for group in groups:
+        for item in group:
+            key = str(item.get("id") or item.get("normalized_keyword") or "")
+            if key and key not in merged:
+                merged[key] = item
+    return list(merged.values())
+
+
+def _latest_positions(rankings: list[dict[str, Any]], domain: str) -> dict[str, dict[str, Any]]:
+    """Prefer the newest real observation over disconnected-source placeholders."""
+    latest: dict[str, dict[str, Any]] = {}
+    placeholders: dict[str, dict[str, Any]] = {}
+    for row in rankings:
+        if row.get("domain") != domain:
+            continue
+        key = str(row.get("tracked_keyword_id"))
+        if row.get("source") == "ranking_source_unavailable":
+            placeholders.setdefault(key, row)
+            continue
+        if key not in latest:
+            latest[key] = row
+    for key, row in placeholders.items():
+        latest.setdefault(key, row)
+    return latest
+
+
+def _parse_alert_sides(raw: Any) -> dict[str, str]:
+    if not raw:
+        return {}
+    if raw in {"better_or_equal", "worse"}:
+        return {"__legacy__": str(raw)}
+    if isinstance(raw, dict):
+        return {str(key): str(value) for key, value in raw.items()}
+    try:
+        parsed = json.loads(str(raw))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return {"__legacy__": str(raw)}
+    if isinstance(parsed, dict):
+        return {str(key): str(value) for key, value in parsed.items()}
+    return {}
+
+
+def _ranking_position(row: dict[str, Any] | None) -> int | None:
+    if not row or row.get("position_status") == "unavailable":
+        return None
+    position = row.get("position")
+    if position is None:
+        return None
+    try:
+        value = int(position)
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 1 else None
+
+
+async def _public_keywords_by_id(keyword_ids: list[str]) -> dict[str, dict[str, Any]]:
+    repo = get_keyword_repository()
+    ids = [str(keyword_id) for keyword_id in keyword_ids if keyword_id]
+    if hasattr(repo, "hydrate_keywords"):
+        hydrated = await repo.hydrate_keywords(ids)
+        public = {}
+        for row in hydrated:
+            item = _public_keyword(row)
+            item["source_pages"] = item.get("sources") or []
+            public[str(row.get("id"))] = item
+        return public
+    explorer = get_keywords_explorer_service()
+    public = {}
+    for keyword_id in ids:
+        item = await explorer.get_keyword(keyword_id)
+        if item:
+            public[keyword_id] = item
+    return public
+
+
+class KeywordResearchService:
+    """Coordinate shared Module 01 workflows."""
+
+    def __init__(self) -> None:
+        self._ready = False
+
+    @property
+    def repo(self):
+        return get_module_repository()
+
+    async def ensure_ready(self) -> None:
+        if self._ready:
+            return
+        if not await self.repo.tables_ready():
+            raise ModuleRepositoryError(
+                "Module 01 tables are missing. Apply database/features/keyword_research.sql."
+            )
+        self._ready = True
+
+    async def overview(self, keyword_id: str) -> dict[str, Any] | None:
+        detail = await get_keywords_explorer_service().get_keyword(keyword_id)
+        if not detail:
+            return None
+        related, history = await asyncio.gather(
+            get_keywords_explorer_service().related(keyword_id),
+            self.repo.list_metric_history(keyword_id),
+        )
+        return {
+            **detail,
+            "clicks": None,
+            "traffic_potential": None,
+            "competition": None,
+            "serp": {"status": "unavailable", "results": [], "features": []},
+            "search_volume_trend": history,
+            "related": (related or {}).get("related") or [],
+            "disclaimer": (
+                "Search volume, CPC, clicks, traffic potential, and SERP rows stay unavailable "
+                "until an authorized measurement source is connected."
+            ),
+        }
+
+    async def magic_tool(
+        self,
+        *,
+        query: str | None = None,
+        intent: str | None = None,
+        min_difficulty: float | None = None,
+        max_difficulty: float | None = None,
+        market: str = "default",
+        language: str = "en",
+        mode: str = "matching",
+        sort: str = "keyword",
+        limit: int = 50,
+        offset: int = 0,
+        min_volume: float | None = None,
+        max_volume: float | None = None,
+        min_cpc: float | None = None,
+        max_cpc: float | None = None,
+        treat_null_as_zero: bool = False,
+        device: str | None = None,
+    ) -> dict[str, Any]:
+        metric_filters = {
+            "min_difficulty": min_difficulty,
+            "max_difficulty": max_difficulty,
+            "min_volume": min_volume,
+            "max_volume": max_volume,
+            "min_cpc": min_cpc,
+            "max_cpc": max_cpc,
+            "treat_null_as_zero": treat_null_as_zero,
+        }
+        explorer = get_keywords_explorer_service()
+        try:
+            from modules.module_01_keyword_research.keywords_explorer.service import validate_metric_ranges
+
+            validate_metric_ranges(
+                min_difficulty=min_difficulty,
+                max_difficulty=max_difficulty,
+                min_volume=min_volume,
+                max_volume=max_volume,
+                min_cpc=min_cpc,
+                max_cpc=max_cpc,
+            )
+        except ValueError as exc:
+            raise Module01Error(str(exc)) from exc
+        if query and not normalize_keyword(query):
+            raise Module01Error("Invalid keyword")
+        seed = normalize_keyword(query) if query else ""
+        crawler_meta: dict[str, Any] = {}
+        crawler_corpus: list[dict[str, Any]] = []
+        if seed:
+            crawler_meta = await explorer.crawler_keywords_for_seed(
+                seed,
+                market=market,
+                language=language,
+                limit=max(limit, 50),
+                include_extracted=mode in {"questions", "long_tail", "related"},
+            )
+            crawler_corpus = [
+                item
+                for item in (crawler_meta.get("corpus") or [])
+                if matches_metric_filters(item, metric_filters)
+                and (not intent or item.get("intent") == intent)
+            ]
+        use_query_filter = not (seed and mode in {"questions", "long_tail", "related"})
+        listed = await explorer.list_keywords(
+            q=query if use_query_filter else None,
+            intent=intent,
+            market=market,
+            language=language,
+            device=device,
+            limit=10000,
+            offset=0,
+            **metric_filters,
+        )
+        items = [item for item in listed["items"] if matches_metric_filters(item, metric_filters)]
+        items = _merge_keywords(items, crawler_corpus if mode != "matching" else [])
+        seed_tokens = set(expand_seed_tokens(seed) or content_tokens(seed) or tokenize(seed))
+        distinctive = set(distinctive_seed_tokens(seed) or seed_tokens)
+        crawler_keys = {
+            str(item.get("id") or item.get("normalized_keyword") or "")
+            for item in crawler_corpus
+        }
+
+        def _keyword_text(item: dict[str, Any]) -> str:
+            return str(item.get("normalized_keyword") or item.get("keyword") or "")
+
+        def _related_to_seed(item: dict[str, Any]) -> bool:
+            keyword = _keyword_text(item)
+            if not seed:
+                return True
+            if seed_keyword_matches(seed, keyword) or seed_tokens_match(seed, keyword) or phrase_matches(seed, keyword):
+                return True
+            needed = distinctive_seed_tokens(seed) or list(distinctive)
+            overlap = distinctive_token_overlap(seed, set(tokenize(keyword)))
+            min_overlap = 1 if len(needed) <= 1 else min(2, len(needed))
+            return overlap >= min_overlap
+
+        def _from_matched_pages(item: dict[str, Any]) -> bool:
+            return str(item.get("id") or item.get("normalized_keyword") or "") in crawler_keys
+
+        crawler_available = bool(crawler_meta.get("crawler_data_available")) if seed else True
+        if seed and not crawler_available and mode != "matching":
+            items = []
+        elif mode == "matching":
+            crawler_matching = [
+                item
+                for item in crawler_corpus
+                if not seed
+                or seed_keyword_matches(seed, _keyword_text(item))
+                or seed_tokens_match(seed, _keyword_text(item))
+                or phrase_matches(seed, _keyword_text(item))
+            ]
+            items = [
+                item
+                for item in _merge_keywords(items, crawler_matching)
+                if not seed
+                or seed_keyword_matches(seed, _keyword_text(item))
+                or seed_tokens_match(seed, _keyword_text(item))
+                or phrase_matches(seed, _keyword_text(item))
+            ]
+        elif mode == "questions":
+            items = [
+                item
+                for item in items
+                if (item.get("normalized_keyword") or "").split(" ")[0]
+                in {"how", "what", "why", "when", "where", "who"}
+                and len((item.get("normalized_keyword") or "").split()) >= 3
+                and (_related_to_seed(item) or _from_matched_pages(item))
+            ]
+        elif mode == "long_tail":
+            items = [
+                item
+                for item in items
+                if len((item.get("normalized_keyword") or "").split()) >= 3
+                and _related_to_seed(item)
+            ]
+        elif mode == "related" and seed:
+            related_pool = [
+                item
+                for item in items
+                if seed != item.get("normalized_keyword")
+                and (_from_matched_pages(item) or _related_to_seed(item))
+            ]
+            related = find_related_keywords(
+                {"normalized_keyword": seed, "keyword": seed},
+                related_pool,
+                limit=max(limit + offset, 50),
+                min_score=10.0,
+            )
+            related_ids = {str(item.get("id")) for item in related if item.get("id")}
+            related_names = {item.get("normalized_keyword") for item in related}
+            items = [
+                item
+                for item in related_pool
+                if (
+                    str(item.get("id")) in related_ids
+                    or item.get("normalized_keyword") in related_names
+                    or _related_to_seed(item)
+                )
+            ]
+        reverse = sort.startswith("-")
+        key = sort[1:] if reverse else sort
+        numeric_sort_fields = {
+            "search_volume",
+            "cpc",
+            "difficulty",
+            "clicks",
+            "traffic_potential",
+            "relevance_score",
+            "relevance",
+        }
+        if key == "relevance":
+            key = "relevance_score"
+        present = [item for item in items if item.get(key) is not None]
+        missing = [item for item in items if item.get(key) is None]
+        if key in numeric_sort_fields:
+            def _numeric_key(item: dict[str, Any]) -> float:
+                try:
+                    return float(item.get(key))
+                except (TypeError, ValueError):
+                    return 0.0
+
+            present.sort(key=_numeric_key, reverse=reverse)
+        else:
+            present.sort(key=lambda item: str(item.get(key) or "").lower(), reverse=reverse)
+        items = present + missing
+        total = len(items)
+        page = items[offset : offset + limit]
+        groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for item in page:
+            token = (item.get("normalized_keyword") or "other").split(" ")[0]
+            groups[token].append(item)
+        payload = {
+            "items": page,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "groups": groups,
+            "filters": {
+                "search_volume": "applied",
+                "cpc": "applied",
+                "difficulty": "applied",
+                "intent": intent,
+                "market": market,
+                "language": language,
+                "device": device,
+                "device_metrics": "unavailable",
+                "treat_null_as_zero": treat_null_as_zero,
+            },
+            "disclaimer": (
+                "Volume and CPC filters use stored measured values. "
+                "NULL volume or CPC is excluded unless treat_null_as_zero is selected. "
+                "Device-specific demand metrics stay unavailable without a measurement source."
+            ),
+            "requested_filters": {
+                "min_volume": min_volume,
+                "max_volume": max_volume,
+                "min_cpc": min_cpc,
+                "max_cpc": max_cpc,
+                "min_difficulty": min_difficulty,
+                "max_difficulty": max_difficulty,
+                "intent": intent,
+                "market": market,
+                "device": device,
+                "treat_null_as_zero": treat_null_as_zero,
+                "applied": True,
+            },
+        }
+        if seed:
+            payload["seed"] = seed
+            payload["seed_keyword"] = crawler_meta.get("seed_keyword")
+            payload["pages_indexed"] = crawler_meta.get("pages_indexed")
+            payload["pages_matched"] = crawler_meta.get("pages_matched") or crawler_meta.get("pages_examined") or 0
+            payload["crawler_data_available"] = bool(crawler_meta.get("crawler_data_available"))
+            if crawler_meta.get("message") and not items:
+                payload["message"] = crawler_meta["message"]
+            elif crawler_meta.get("disclaimer"):
+                payload["disclaimer"] = (
+                    "Matching, questions, long-tail, and related keywords use indexed crawler content. "
+                    + str(crawler_meta.get("disclaimer"))
+                )
+        return payload
+
+    async def create_rank_project(self, user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        await self.ensure_ready()
+        domain = normalize_domain(payload.get("domain"))
+        if not domain:
+            raise Module01Error("Invalid domain")
+        device = payload.get("device") or "desktop"
+        if device not in {"desktop", "mobile"}:
+            raise Module01Error("device must be desktop or mobile")
+        return await self.repo.create_rank_project(
+            user_id=user_id,
+            name=payload.get("name") or domain,
+            domain=domain,
+            country=payload.get("country") or "US",
+            city=payload.get("city"),
+            language=payload.get("language") or "en",
+            search_engine=payload.get("search_engine") or "google",
+            device=device,
+        )
+
+    async def require_project(self, project_id: str, user_id: str) -> dict[str, Any]:
+        project = await self.repo.get_rank_project(project_id)
+        if not project:
+            raise Module01Error("Project not found")
+        if str(project.get("user_id")) != str(user_id):
+            raise PermissionError("You do not own this project")
+        return project
+
+    async def add_tracked_keyword(self, project_id: str, user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        project = await self.require_project(project_id, user_id)
+        keyword = (payload.get("keyword") or "").strip()
+        normalized = normalize_keyword(keyword)
+        if not normalized:
+            raise Module01Error("Invalid keyword")
+        saved = await get_keywords_explorer_service().save_keyword(
+            keyword,
+            market=project.get("country") or "default",
+            language=project.get("language") or "en",
+            source="rank_tracker",
+        )
+        return await self.repo.add_tracked_keyword(
+            project_id=project_id,
+            keyword_id=saved.get("id"),
+            keyword=keyword,
+            normalized_keyword=normalized,
+            tags=payload.get("tags") or [],
+            group_name=payload.get("group_name"),
+        )
+
+    async def add_competitor(self, project_id: str, user_id: str, domain: str) -> dict[str, Any]:
+        await self.require_project(project_id, user_id)
+        normalized = normalize_domain(domain)
+        if not normalized:
+            raise Module01Error("Invalid competitor domain")
+        return await self.repo.add_competitor(project_id, normalized)
+
+    async def check_rankings(self, project_id: str, user_id: str) -> dict[str, Any]:
+        project = await self.require_project(project_id, user_id)
+        keywords = await self.repo.list_tracked_keywords(project_id)
+        if not keywords:
+            return {
+                "status": "empty",
+                "message": "Add a tracked keyword first. Rank Tracker does not invent rankings from a domain crawl.",
+                "checked": 0,
+                "results": [],
+            }
+        if ranking_source_available():
+            stored = []
+            for keyword in keywords:
+                try:
+                    payload = await search_google(
+                        keyword["keyword"],
+                        hl=project.get("language") or "en",
+                        gl=project.get("country") or "US",
+                        location=location_for(city=project.get("city"), country=project.get("country")),
+                        device=project.get("device"),
+                        num=100,
+                    )
+                except SerpApiError as exc:
+                    raise Module01Error(str(exc)) from exc
+                if payload.get("status") != "available":
+                    raise Module01Error(payload.get("message") or "SERP lookup failed")
+                match = find_domain_ranking(payload.get("organic_results") or [], project["domain"])
+                stored.append(
+                    await self.repo.add_ranking(
+                        project_id=project_id,
+                        tracked_keyword_id=keyword["id"],
+                        domain=project["domain"],
+                        ranking_url=(match or {}).get("url"),
+                        position=(match or {}).get("position"),
+                        position_status="ranked" if match else "not_in_top_results",
+                        serp_features=payload.get("features") or [],
+                        featured_snippet=payload.get("featured_snippet"),
+                        local_pack=payload.get("local_pack"),
+                        country=project.get("country"),
+                        city=project.get("city"),
+                        language=project.get("language"),
+                        device=project.get("device"),
+                        search_engine=project.get("search_engine"),
+                        source="serpapi",
+                    )
+                )
+            await self.evaluate_alerts(project_id)
+            return {
+                "status": "ok",
+                "message": "Live Google positions were collected from SerpAPI.",
+                "checked": len(stored),
+                "results": stored,
+                "source": "serpapi",
+            }
+        stored = []
+        for keyword in keywords:
+            stored.append(
+                await self.repo.add_ranking(
+                    project_id=project_id,
+                    tracked_keyword_id=keyword["id"],
+                    domain=project["domain"],
+                    ranking_url=None,
+                    position=None,
+                    position_status="unavailable",
+                    serp_features=[],
+                    featured_snippet=None,
+                    local_pack=None,
+                    country=project.get("country"),
+                    city=project.get("city"),
+                    language=project.get("language"),
+                    device=project.get("device"),
+                    search_engine=project.get("search_engine"),
+                    source="ranking_source_unavailable",
+                )
+            )
+        return {
+            "status": "unavailable",
+            "message": "No authorized ranking source is connected. Positions were stored as unavailable.",
+            "checked": len(stored),
+            "results": stored,
+        }
+
+    async def import_rankings(self, project_id: str, user_id: str, rows: list[dict[str, Any]], source: str) -> dict[str, Any]:
+        project = await self.require_project(project_id, user_id)
+        source = require_import_source(source)
+        keywords = {item["normalized_keyword"]: item for item in await self.repo.list_tracked_keywords(project_id)}
+        staged: list[tuple[dict[str, Any], dict[str, Any], int | None]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                raise Module01Error("Each ranking row must be an object")
+            raw_position = row.get("position")
+            position: int | None = None
+            if raw_position is not None:
+                if isinstance(raw_position, bool) or not isinstance(raw_position, (int, float)):
+                    raise Module01Error("Ranking position must be a positive integer or null")
+                if float(raw_position) != int(raw_position) or int(raw_position) < 1:
+                    raise Module01Error("Ranking position must be a positive integer or null")
+                position = int(raw_position)
+            normalized = normalize_keyword(row.get("keyword"))
+            tracked = keywords.get(normalized)
+            if not tracked:
+                continue
+            staged.append((row, tracked, position))
+        stored = []
+        for row, tracked, position in staged:
+            stored.append(
+                await self.repo.add_ranking(
+                    project_id=project_id,
+                    tracked_keyword_id=tracked["id"],
+                    domain=normalize_domain(row.get("domain")) or project["domain"],
+                    ranking_url=row.get("ranking_url"),
+                    position=position,
+                    position_status="ranked" if position is not None else row.get("position_status") or "unavailable",
+                    serp_features=row.get("serp_features") or [],
+                    featured_snippet=row.get("featured_snippet"),
+                    local_pack=row.get("local_pack"),
+                    country=project.get("country"),
+                    city=project.get("city"),
+                    language=project.get("language"),
+                    device=row.get("device") or project.get("device"),
+                    search_engine=project.get("search_engine"),
+                    source=source,
+                    checked_at=row.get("checked_at"),
+                )
+            )
+        await self.evaluate_alerts(project_id)
+        return {"imported": len(stored), "results": stored}
+
+    async def ranking_reports(self, project_id: str, user_id: str) -> dict[str, Any]:
+        project = await self.require_project(project_id, user_id)
+        keywords, rankings, competitors = await asyncio.gather(
+            self.repo.list_tracked_keywords(project_id),
+            self.repo.list_rankings(project_id),
+            self.repo.list_competitors(project_id),
+        )
+        latest = _latest_positions(rankings, project["domain"])
+        positions = []
+        current = []
+        for keyword in keywords:
+            row = latest.get(str(keyword["id"]))
+            position = _ranking_position(row)
+            positions.append(position)
+            current.append(
+                {
+                    "keyword": keyword["keyword"],
+                    "tags": keyword.get("tags") or [],
+                    "group_name": keyword.get("group_name"),
+                    "position": position,
+                    "position_status": (row or {}).get("position_status") or "pending",
+                    "ranking_url": (row or {}).get("ranking_url"),
+                    "serp_features": (row or {}).get("serp_features") or [],
+                    "featured_snippet": (row or {}).get("featured_snippet"),
+                    "local_pack": (row or {}).get("local_pack"),
+                    "checked_at": (row or {}).get("checked_at"),
+                }
+            )
+        history = rankings
+        changes = []
+        by_keyword: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for row in rankings:
+            if row.get("domain") == project["domain"]:
+                by_keyword[str(row["tracked_keyword_id"])].append(row)
+        for keyword in keywords:
+            series = [
+                row
+                for row in (by_keyword.get(str(keyword["id"])) or [])
+                if row.get("source") != "ranking_source_unavailable"
+            ]
+            if len(series) >= 2:
+                current_pos = _ranking_position(series[0])
+                previous_pos = _ranking_position(series[1])
+                delta = None
+                if current_pos is not None and previous_pos is not None:
+                    delta = previous_pos - current_pos
+                changes.append(
+                    {
+                        "keyword": keyword["keyword"],
+                        "previous_position": previous_pos,
+                        "current_position": current_pos,
+                        "change": delta,
+                        "change_status": "available" if delta is not None else "unavailable",
+                    }
+                )
+        competitor_report = []
+        domains = [project["domain"], *[item["domain"] for item in competitors]]
+        domain_positions: dict[str, list[int | None]] = {}
+        for domain in domains:
+            latest_domain = _latest_positions(rankings, domain)
+            domain_positions[domain] = [
+                _ranking_position(latest_domain.get(str(keyword["id"])))
+                for keyword in keywords
+            ]
+            competitor_report.append(
+                {
+                    "domain": domain,
+                    **top_ten_coverage(domain_positions[domain]),
+                    **weighted_visibility(domain_positions[domain]),
+                }
+            )
+        tagged = defaultdict(list)
+        for item in current:
+            for tag in item.get("tags") or ["untagged"]:
+                tagged[tag].append(item)
+            if item.get("group_name"):
+                tagged[f"group:{item['group_name']}"].append(item)
+        coverage = top_ten_coverage(positions)
+        visibility = weighted_visibility(positions)
+        empty = not keywords
+        return {
+            "project": project,
+            "tracked_keyword_count": len(keywords),
+            "empty": empty,
+            "empty_message": (
+                "Add a tracked keyword first. Creating a project or crawling the domain does not add rankings."
+                if empty
+                else None
+            ),
+            "current_ranking_report": current,
+            "position_changes_report": changes,
+            "ranking_history_report": history,
+            "competitor_comparison_report": competitor_report,
+            "ranking_distribution_report": ranking_distribution(positions),
+            "serp_features_report": [
+                item for item in current if item.get("serp_features") or item.get("featured_snippet") or item.get("local_pack")
+            ],
+            "visibility_report": visibility,
+            "top_ten_coverage": coverage,
+            "share_of_voice_report": share_of_voice(domain_positions),
+            "tagged_keyword_group_report": tagged,
+            "disclaimer": (
+                "Top-ten coverage and weighted visibility are different metrics. "
+                "Unavailable rankings are not treated as fabricated positions."
+            ),
+        }
+
+    async def create_alert(self, project_id: str, user_id: str, threshold: int, tracked_keyword_id: str | None) -> dict[str, Any]:
+        await self.require_project(project_id, user_id)
+        if tracked_keyword_id:
+            tracked = await self.repo.list_tracked_keywords(project_id)
+            if not any(str(item.get("id")) == str(tracked_keyword_id) for item in tracked):
+                raise Module01Error("Tracked keyword not found")
+        return await self.repo.create_alert(
+            project_id=project_id,
+            tracked_keyword_id=tracked_keyword_id,
+            threshold=threshold,
+        )
+
+    async def evaluate_alerts(self, project_id: str) -> list[dict[str, Any]]:
+        alerts, rankings, project = await asyncio.gather(
+            self.repo.list_alerts(project_id),
+            self.repo.list_rankings(project_id),
+            self.repo.get_rank_project(project_id),
+        )
+        if not project:
+            return []
+        latest = _latest_positions(rankings, project["domain"])
+        history_by_keyword: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for row in rankings:
+            if row.get("domain") == project["domain"] and row.get("source") != "ranking_source_unavailable":
+                history_by_keyword[str(row["tracked_keyword_id"])].append(row)
+        events = []
+        for alert in alerts:
+            if alert.get("enabled") is False:
+                continue
+            keyword_ids = [alert["tracked_keyword_id"]] if alert.get("tracked_keyword_id") else list(latest)
+            sides = _parse_alert_sides(alert.get("last_side"))
+            for keyword_id in keyword_ids:
+                row = latest.get(str(keyword_id))
+                position = _ranking_position(row)
+                side = alert_side(position, int(alert["threshold"]))
+                if side is None:
+                    continue
+                previous = sides.get(str(keyword_id))
+                if previous is None and alert.get("tracked_keyword_id"):
+                    previous = sides.get("__legacy__")
+                series = history_by_keyword.get(str(keyword_id)) or []
+                previous_position = _ranking_position(series[1]) if len(series) >= 2 else None
+                if previous and previous != side:
+                    events.append(
+                        await self.repo.add_alert_event(
+                            alert_id=alert["id"],
+                            project_id=project_id,
+                            tracked_keyword_id=keyword_id,
+                            previous_position=previous_position,
+                            current_position=position,
+                            threshold=alert["threshold"],
+                            message=f"Keyword crossed ranking threshold {alert['threshold']}",
+                        )
+                    )
+                sides[str(keyword_id)] = side
+            encoded = json.dumps(sides, sort_keys=True)
+            await self.repo.update_alert(alert["id"], last_side=encoded)
+            alert["last_side"] = encoded
+        return events
+
+    async def create_list(self, user_id: str, name: str) -> dict[str, Any]:
+        await self.ensure_ready()
+        if not name.strip():
+            raise Module01Error("List name is required")
+        return await self.repo.create_list(user_id, name.strip())
+
+    async def list_detail(self, list_id: str, user_id: str) -> dict[str, Any]:
+        record = await self.repo.get_list(list_id)
+        if not record or str(record.get("user_id")) != str(user_id):
+            raise Module01Error("List not found")
+        rows = await self.repo.list_list_items(list_id)
+        keywords = await _public_keywords_by_id([str(row["keyword_id"]) for row in rows])
+        items = [keywords[str(row["keyword_id"])] for row in rows if str(row["keyword_id"]) in keywords]
+        return {**record, "items": items}
+
+    async def import_list(self, list_id: str, user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        detail = await self.list_detail(list_id, user_id)
+        keywords: list[str] = []
+        for item in payload.get("keywords") or []:
+            if isinstance(item, str) and item.strip():
+                keywords.append(item.strip())
+        csv_text = str(payload.get("csv") or "").strip()
+        if csv_text:
+            reader = csv.DictReader(io.StringIO(csv_text))
+            if reader.fieldnames:
+                key = next((name for name in reader.fieldnames if name and name.strip().lower() in {"keyword", "keywords"}), reader.fieldnames[0])
+                for row in reader:
+                    value = str(row.get(key) or "").strip()
+                    if value:
+                        keywords.append(value)
+            else:
+                for line in csv_text.splitlines():
+                    value = line.strip().strip(",")
+                    if value and value.lower() != "keyword":
+                        keywords.append(value)
+        added = []
+        seen: set[str] = set()
+        explorer = get_keywords_explorer_service()
+        existing = {str(item.get("normalized_keyword") or "") for item in detail.get("items") or []}
+        for keyword in keywords:
+            normalized = normalize_keyword(keyword)
+            if not normalized or normalized in seen or normalized in existing:
+                continue
+            seen.add(normalized)
+            saved = await explorer.save_keyword(keyword)
+            added.append(await self.repo.add_list_item(detail["id"], str(saved["id"])))
+        refreshed = await self.list_detail(list_id, user_id)
+        return {"list": refreshed, "imported": len(added), "count": len(refreshed.get("items") or [])}
+
+    async def export_list(self, list_id: str, user_id: str) -> dict[str, Any]:
+        detail = await self.list_detail(list_id, user_id)
+        output = io.StringIO(newline="")
+        writer = csv.writer(output, lineterminator="\n")
+        writer.writerow(["keyword", "normalized_keyword", "market", "language", "difficulty", "intent"])
+        for item in detail["items"]:
+            writer.writerow(
+                [
+                    item.get("keyword") or "",
+                    item.get("normalized_keyword") or "",
+                    item.get("market") or "",
+                    item.get("language") or "",
+                    "" if item.get("difficulty") is None else item.get("difficulty"),
+                    item.get("intent") or "",
+                ]
+            )
+        return {"filename": f"{detail['name']}.csv", "csv": output.getvalue(), "count": len(detail["items"])}
+
+    async def create_strategy(self, user_id: str, name: str) -> dict[str, Any]:
+        await self.ensure_ready()
+        if not name.strip():
+            raise Module01Error("Strategy name is required")
+        return await self.repo.create_strategy(user_id, name.strip())
+
+    async def strategy_detail(self, strategy_id: str, user_id: str) -> dict[str, Any]:
+        strategy = await self.repo.get_strategy(strategy_id)
+        if not strategy or str(strategy.get("user_id")) != str(user_id):
+            raise Module01Error("Strategy not found")
+        cluster_rows = await self.repo.list_strategy_clusters(strategy_id)
+        item_rows = []
+        for cluster in cluster_rows:
+            item_rows.extend(
+                [{**row, "_cluster_id": cluster["id"]} for row in await self.repo.list_strategy_items(cluster["id"])]
+            )
+        item_rows = [dict(row) for row in item_rows]
+        keywords = await _public_keywords_by_id([str(row["keyword_id"]) for row in item_rows])
+        items_by_cluster: dict[str, list[dict[str, Any]]] = {str(cluster["id"]): [] for cluster in cluster_rows}
+        for row in item_rows:
+            cluster_id = str(row.pop("_cluster_id"))
+            items_by_cluster.setdefault(cluster_id, []).append(
+                {**row, "keyword": keywords.get(str(row["keyword_id"]))}
+            )
+        clusters = [{**cluster, "items": items_by_cluster.get(str(cluster["id"])) or []} for cluster in cluster_rows]
+        return {**strategy, "clusters": clusters}
+
+    async def personal_kd(self, user_id: str | None, domain: str, keyword: str) -> dict[str, Any]:
+        await self.ensure_ready()
+        normalized_domain = normalize_domain(domain)
+        normalized_keyword = normalize_keyword(keyword)
+        if not normalized_domain or not normalized_keyword:
+            raise Module01Error("Domain and keyword are required")
+        adapter = get_crawler_adapter()
+        pages, links, ranking_position = await asyncio.gather(
+            adapter.load_pages(),
+            adapter.list_links(),
+            self.latest_rank_position(user_id, normalized_domain, normalized_keyword),
+        )
+        result = calculate_personal_kd(
+            normalized_domain,
+            normalized_keyword,
+            pages,
+            links,
+            ranking_position=ranking_position,
+        )
+        saved = await self.repo.save_personal_kd(
+            user_id=user_id,
+            domain=normalized_domain,
+            keyword=keyword,
+            normalized_keyword=normalized_keyword,
+            general_kd=result["general_kd"],
+            personal_kd=result["personal_kd"],
+            factors=result["factors"],
+            missing_signals=result["missing_signals"],
+            recommendation=result["recommendation"],
+            method=result["method"],
+        )
+        return {**result, "id": saved.get("id"), "calculated_at": saved.get("calculated_at")}
+
+    async def run_cannibalization(self, user_id: str | None, domain: str) -> dict[str, Any]:
+        await self.ensure_ready()
+        normalized = normalize_domain(domain)
+        if not normalized:
+            raise Module01Error("Invalid domain")
+        pages = await get_crawler_adapter().pages_for_domain(normalized)
+        if not pages:
+            return {
+                "status": "no_crawler_data",
+                "domain": normalized,
+                "cases": [],
+                "message": "No indexed pages were found. Cannibalization analysis does not start a crawl.",
+            }
+        detected = detect_cannibalization(normalized, pages)
+        ranking_lookup = await self.ranking_urls_for_domain(user_id, normalized)
+        stored = []
+        for case in detected:
+            urls_payload = []
+            ranked_urls = 0
+            for item in case["urls"]:
+                rank = ranking_lookup.get(item.get("url") or "")
+                if rank:
+                    ranked_urls += 1
+                urls_payload.append(
+                    {
+                        **item,
+                        "ranking_position": None if not rank else rank.get("position"),
+                        "ranking_status": "unavailable" if not rank else rank.get("position_status") or "ranked",
+                    }
+                )
+            evidence = {
+                **case["evidence"],
+                "ranking_data": "available" if ranked_urls else "unavailable",
+            }
+            record = await self.repo.upsert_cannibal_case(
+                user_id=user_id,
+                domain=normalized,
+                keyword=case["keyword"],
+                normalized_keyword=case["normalized_keyword"],
+                similarity=case["similarity"],
+                severity=case["severity"],
+                evidence=evidence,
+            )
+            urls = await self.repo.replace_cannibal_urls(record["id"], urls_payload)
+            await self.repo.add_cannibal_history(record["id"], {"urls": urls, "similarity": case["similarity"]})
+            stored.append({**record, "competing_urls": urls})
+        return {"status": "ok", "domain": normalized, "count": len(stored), "cases": stored}
+
+    async def create_map_project(self, user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        await self.ensure_ready()
+        grid_size = int(payload.get("grid_size") or 5)
+        radius = float(payload.get("radius_km") or 0)
+        keywords = []
+        for item in [payload.get("keyword"), *(payload.get("keywords") or [])]:
+            normalized = (item or "").strip()
+            if normalized and normalized not in keywords:
+                keywords.append(normalized)
+        if not keywords:
+            raise Module01Error("At least one local keyword is required")
+        points = generate_grid(
+            float(payload["latitude"]),
+            float(payload["longitude"]),
+            radius,
+            grid_size,
+        )
+        project = await self.repo.create_map_project(
+            user_id=user_id,
+            business_name=payload.get("business_name"),
+            domain=payload.get("domain"),
+            keyword=keywords[0],
+            keywords=keywords,
+            location_label=payload.get("location_label"),
+            latitude=float(payload["latitude"]),
+            longitude=float(payload["longitude"]),
+            radius_km=radius,
+            grid_size=grid_size,
+        )
+        stored_points = []
+        stored_results = []
+        for point in points:
+            saved_point = await self.repo.add_map_point(project_id=project["id"], **point)
+            stored_points.append(saved_point)
+            for keyword in keywords:
+                stored_results.append(
+                    await self.repo.add_map_result(
+                        project_id=project["id"],
+                        grid_point_id=saved_point["id"],
+                        keyword=keyword,
+                        position=None,
+                        position_status="unavailable",
+                        source="maps_source_unavailable" if not maps_source_available() else "maps_provider",
+                    )
+                )
+        return {
+            **project,
+            "grid": stored_points,
+            "results": stored_results,
+            "ranking_status": "unavailable",
+            "message": "Grid coordinates were stored. Rankings stay unavailable until an authorized Maps source is connected.",
+        }
+
+    async def map_detail(self, project_id: str, user_id: str, keyword: str | None = None, tracked_on: str | None = None) -> dict[str, Any]:
+        project = await self.repo.get_map_project(project_id)
+        if not project or str(project.get("user_id")) != str(user_id):
+            raise Module01Error("Map project not found")
+        keywords = project.get("keywords") or [project.get("keyword")]
+        if isinstance(keywords, str):
+            keywords = [keywords]
+        selected = keyword or project.get("keyword")
+        points = await self.repo.list_map_points(project_id)
+        results = await self.repo.list_map_results(project_id)
+        ordered = sorted(
+            enumerate(results),
+            key=lambda pair: (str(pair[1].get("tracked_at") or ""), pair[0]),
+            reverse=True,
+        )
+        by_point: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for _, row in ordered:
+            if selected and row.get("keyword") != selected:
+                continue
+            if tracked_on and str(row.get("tracked_at") or "")[:10] != tracked_on:
+                continue
+            if row.get("grid_point_id"):
+                by_point[str(row["grid_point_id"])].append(row)
+        latest: dict[str, dict[str, Any]] = {}
+        for point_id, rows in by_point.items():
+            explicit = [row for row in rows if row.get("source") != "maps_source_unavailable"]
+            latest[point_id] = (explicit or rows)[0]
+        cells = []
+        for point in points:
+            result = latest.get(str(point["id"])) or {}
+            cells.append(
+                {
+                    **point,
+                    "keyword": selected,
+                    "position": result.get("position"),
+                    "position_status": result.get("position_status") or "unavailable",
+                    "tracked_at": result.get("tracked_at"),
+                    "source": result.get("source"),
+                }
+            )
+        dates = sorted({str(row.get("tracked_at") or "")[:10] for row in results if row.get("tracked_at")})
+        return {
+            **project,
+            "keyword": selected,
+            "keywords": keywords,
+            "cells": cells,
+            "history": results,
+            "available_dates": dates,
+            "disclaimer": (
+                "Unavailable cells mean no authorized Maps ranking was collected. "
+                "They are not treated as positions outside the tracked range."
+            ),
+        }
+
+    async def import_map_rankings(
+        self,
+        project_id: str,
+        user_id: str,
+        rows: list[dict[str, Any]],
+        source: str,
+    ) -> dict[str, Any]:
+        project = await self.map_detail(project_id, user_id)
+        source = require_import_source(source)
+        points = {(int(item["row_index"]), int(item["col_index"])): item for item in await self.repo.list_map_points(project_id)}
+        stored = []
+        for row in rows:
+            point = points.get((int(row["row_index"]), int(row["col_index"])))
+            if not point:
+                continue
+            raw_position = row.get("position")
+            position: int | None = None
+            if raw_position is not None:
+                if isinstance(raw_position, bool) or not isinstance(raw_position, (int, float)):
+                    raise Module01Error("Maps ranking position must be a positive integer or null")
+                if float(raw_position) != int(raw_position) or int(raw_position) < 1:
+                    raise Module01Error("Maps ranking position must be a positive integer or null")
+                position = int(raw_position)
+            stored.append(
+                await self.repo.add_map_result(
+                    project_id=project_id,
+                    grid_point_id=point["id"],
+                    keyword=row.get("keyword") or project["keyword"],
+                    position=position,
+                    position_status=row.get("position_status")
+                    or ("ranked" if position is not None else "unavailable"),
+                    source=source,
+                    tracked_at=row.get("tracked_at"),
+                )
+            )
+        return {"imported": len(stored), "results": stored}
+
+    async def compare_map_dates(self, project_id: str, user_id: str, date_a: str, date_b: str, keyword: str | None = None) -> dict[str, Any]:
+        left = await self.map_detail(project_id, user_id, keyword=keyword, tracked_on=date_a)
+        right = await self.map_detail(project_id, user_id, keyword=keyword, tracked_on=date_b)
+        comparison = []
+        right_by_point = {str(cell["id"]): cell for cell in right["cells"]}
+        for cell in left["cells"]:
+            other = right_by_point.get(str(cell["id"])) or {}
+            comparison.append(
+                {
+                    "grid_point_id": cell["id"],
+                    "row_index": cell["row_index"],
+                    "col_index": cell["col_index"],
+                    "latitude": cell["latitude"],
+                    "longitude": cell["longitude"],
+                    "date_a": date_a,
+                    "date_b": date_b,
+                    "position_a": cell.get("position"),
+                    "position_b": other.get("position"),
+                    "status_a": cell.get("position_status"),
+                    "status_b": other.get("position_status") or "unavailable",
+                }
+            )
+        return {"project_id": project_id, "keyword": left["keyword"], "radius_km": left.get("radius_km"), "cells": comparison}
+
+    async def gsc_status(self, user_id: str) -> dict[str, Any]:
+        return {
+            "connected": gsc_source_available(),
+            "properties": await self.repo.list_gsc_properties(user_id),
+            "integration": integration_status()["providers"]["google_search_console"],
+        }
+
+    async def analyze_gsc_rows(self, rows: list[dict[str, Any]], totals: dict[str, Any] | None = None) -> dict[str, Any]:
+        visible = [row for row in rows if row.get("query")]
+        visible_clicks = sum(int(row.get("clicks") or 0) for row in visible)
+        visible_impressions = sum(int(row.get("impressions") or 0) for row in visible)
+        totals = totals or {}
+        analyzed = []
+        for row in rows:
+            analyzed.append({**row, **ctr(row.get("clicks"), row.get("impressions"))})
+        return {
+            "rows": analyzed,
+            "hidden_queries": hidden_query_gap(
+                totals.get("clicks"),
+                totals.get("impressions"),
+                visible_clicks,
+                visible_impressions,
+            ),
+            "source": "provided_gsc_rows",
+            "disclaimer": "CTR is calculated from supplied clicks and impressions. No GSC data is invented.",
+        }
+
+    async def collect_analytics_event(self, site_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        site = await self.repo.get_analytics_site(site_id)
+        if not site:
+            raise Module01Error("Analytics site not found")
+        if not payload.get("event_name"):
+            raise Module01Error("event_name is required")
+        occurred_at = payload.get("occurred_at")
+        existing = await self.repo.list_analytics_events(site_id)
+        for event in existing:
+            same_identity = (
+                str(event.get("event_name") or "") == str(payload.get("event_name") or "")
+                and str(event.get("session_id") or "") == str(payload.get("session_id") or "")
+                and str(event.get("visitor_id") or "") == str(payload.get("visitor_id") or "")
+                and str(event.get("page_url") or "") == str(payload.get("page_url") or "")
+            )
+            if not same_identity:
+                continue
+            if occurred_at and str(event.get("occurred_at") or "") == str(occurred_at):
+                return {**event, "duplicate": True}
+            if not occurred_at and event.get("occurred_at"):
+                try:
+                    previous = datetime.fromisoformat(str(event.get("occurred_at")).replace("Z", "+00:00"))
+                    if previous.tzinfo is None:
+                        previous = previous.replace(tzinfo=timezone.utc)
+                    if (datetime.now(timezone.utc) - previous).total_seconds() <= 2:
+                        return {**event, "duplicate": True}
+                except ValueError:
+                    continue
+        return await self.repo.add_analytics_event(site_id=site_id, **payload)
+
+    async def analytics_dashboard(
+        self,
+        site_id: str,
+        user_id: str,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> dict[str, Any]:
+        site = await self.repo.get_analytics_site(site_id)
+        if not site or str(site.get("user_id")) != str(user_id):
+            raise Module01Error("Analytics site not found")
+        events = [
+            event
+            for event in await self.repo.list_analytics_events(site_id)
+            if _in_range(event.get("occurred_at"), start, end)
+        ]
+        chronological = sorted(events, key=lambda event: str(event.get("occurred_at") or ""))
+        pageviews = [event for event in chronological if event.get("event_name") == "page_view"]
+        visitors = {event.get("visitor_id") for event in events if event.get("visitor_id")}
+        sessions = {event.get("session_id") for event in events if event.get("session_id")}
+        first_pageviews: dict[str, dict[str, Any]] = {}
+        last_pageviews: dict[str, dict[str, Any]] = {}
+        for event in pageviews:
+            session_id = str(event.get("session_id") or event.get("visitor_id") or event.get("id") or "")
+            first_pageviews.setdefault(session_id, event)
+            last_pageviews[session_id] = event
+        landing_events = list(first_pageviews.values()) or pageviews
+        exit_events = [event for event in events if event.get("is_exit")] or list(last_pageviews.values())
+        return {
+            "site": site,
+            "source": "first_party",
+            "page_views": len(pageviews),
+            "unique_visitors": len(visitors),
+            "sessions": len(sessions),
+            "traffic_sources": dict(Counter(event.get("source") or "direct" for event in events)),
+            "referrers": dict(Counter(event.get("referrer") or "direct" for event in events)),
+            "landing_pages": dict(Counter(event.get("page_url") or "/" for event in landing_events)),
+            "exit_pages": dict(Counter(event.get("page_url") or "/" for event in exit_events)),
+            "devices": dict(Counter(event.get("device") or "unknown" for event in events)),
+            "browsers": dict(Counter(event.get("browser") or "unknown" for event in events)),
+            "countries": dict(Counter(event.get("country") or "unknown" for event in events)),
+            "custom_events": dict(Counter(event.get("event_name") for event in events if event.get("event_name") != "page_view")),
+            "outbound_clicks": len([event for event in events if event.get("event_name") == "outbound_click"]),
+            "conversions": len([event for event in events if event.get("is_conversion")]),
+            "page_performance": dict(Counter(event.get("page_url") or "/" for event in pageviews)),
+            "date_range": {"start": start, "end": end},
+            "funnels": await self.funnel_reports(site_id, events),
+            "ga_import": await self.ga_import_status(site_id),
+            "disclaimer": "These figures come only from first-party events collected by this platform.",
+        }
+
+    async def funnel_reports(self, site_id: str, events: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        events = events if events is not None else await self.repo.list_analytics_events(site_id)
+        reports = []
+        chronological = sorted(events, key=lambda event: str(event.get("occurred_at") or ""))
+        for funnel in await self.repo.list_funnels(site_id):
+            steps = funnel.get("steps") or []
+            sessions: dict[str, list[str]] = defaultdict(list)
+            for event in chronological:
+                session_id = event.get("session_id")
+                if session_id:
+                    sessions[str(session_id)].append(str(event.get("page_url") or event.get("event_name") or ""))
+            counts = []
+            for index, step in enumerate(steps):
+                matched = 0
+                for path in sessions.values():
+                    cursor = 0
+                    reached = True
+                    for required in steps[: index + 1]:
+                        try:
+                            cursor = path.index(required, cursor) + 1
+                        except ValueError:
+                            reached = False
+                            break
+                    if reached:
+                        matched += 1
+                counts.append({"step": step, "sessions": matched})
+            reports.append({"id": funnel.get("id"), "name": funnel.get("name"), "steps": counts})
+        return reports
+
+    async def ga_import_status(self, site_id: str) -> dict[str, Any]:
+        rows = await self.repo.list_ga_rows(site_id)
+        return {
+            "status": "imported" if rows else "disconnected",
+            "detail": (
+                "Imported Google Analytics rows are stored separately from first-party events."
+                if rows
+                else "Google Analytics import is unavailable until an authorized integration is connected."
+            ),
+            "rows": rows,
+            "source": "google_analytics",
+        }
+
+    async def import_ga_rows(self, site_id: str, user_id: str, rows: list[dict[str, Any]], source: str) -> dict[str, Any]:
+        site = await self.repo.get_analytics_site(site_id)
+        if not site or str(site.get("user_id")) != str(user_id):
+            raise Module01Error("Analytics site not found")
+        source = require_import_source(source)
+        stored = []
+        for row in rows:
+            stored.append(
+                await self.repo.add_ga_row(
+                    site_id=site_id,
+                    observed_date=row.get("observed_date"),
+                    metric_name=row.get("metric_name") or "sessions",
+                    dimension=row.get("dimension"),
+                    dimension_value=row.get("dimension_value"),
+                    metric_value=row.get("metric_value"),
+                    source=source,
+                )
+            )
+        return {"imported": len(stored), "rows": stored, "separated_from": "first_party"}
+
+    async def require_gsc_property(self, property_id: str, user_id: str) -> dict[str, Any]:
+        for item in await self.repo.list_gsc_properties(user_id):
+            if str(item.get("id")) == str(property_id):
+                return item
+        raise Module01Error("GSC property not found")
+
+    async def import_gsc_rows(
+        self,
+        property_id: str,
+        user_id: str,
+        rows: list[dict[str, Any]],
+        source: str,
+        totals: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        await self.require_gsc_property(property_id, user_id)
+        source = require_import_source(source)
+        stored = []
+        for row in rows:
+            calculated = ctr(row.get("clicks"), row.get("impressions"))
+            observed_date = row.get("observed_date") or row.get("date")
+            if not observed_date:
+                raise Module01Error("GSC rows require an observed_date; dates are not invented")
+            stored.append(
+                await self.repo.add_gsc_row(
+                    property_id=property_id,
+                    observed_date=str(observed_date)[:10],
+                    query=row.get("query"),
+                    page=row.get("page"),
+                    country=row.get("country"),
+                    device=row.get("device"),
+                    search_appearance=row.get("search_appearance"),
+                    clicks=row.get("clicks"),
+                    impressions=row.get("impressions"),
+                    ctr=calculated.get("ctr"),
+                    position=row.get("position"),
+                    query_visibility=row.get("query_visibility") or ("anonymized" if not row.get("query") else "visible"),
+                    source=source,
+                )
+            )
+        if totals:
+            await self.repo.save_gsc_totals(property_id, totals)
+        report = await self.gsc_reports(property_id, user_id, totals=totals)
+        return {"imported": len(stored), "report": report}
+
+    async def gsc_reports(
+        self,
+        property_id: str,
+        user_id: str,
+        start: str | None = None,
+        end: str | None = None,
+        compare_start: str | None = None,
+        compare_end: str | None = None,
+        brand_terms: list[str] | None = None,
+        totals: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        property_row = await self.require_gsc_property(property_id, user_id)
+        if totals is None and (
+            property_row.get("last_total_clicks") is not None or property_row.get("last_total_impressions") is not None
+        ):
+            totals = {
+                "clicks": property_row.get("last_total_clicks"),
+                "impressions": property_row.get("last_total_impressions"),
+            }
+        rows = [
+            row
+            for row in await self.repo.list_gsc_rows(property_id)
+            if _in_range(str(row.get("observed_date") or ""), start, end)
+        ]
+        analyzed = await self.analyze_gsc_rows(rows, totals)
+        queries = [row for row in analyzed["rows"] if row.get("query")]
+        pages = [row for row in analyzed["rows"] if row.get("page")]
+        brand_terms = [term.lower() for term in (brand_terms or []) if term]
+        branded = [
+            row
+            for row in queries
+            if any(phrase_matches(term, row.get("query")) or term in tokenize(row.get("query")) for term in brand_terms)
+        ]
+        non_branded = [row for row in queries if row not in branded] if brand_terms else queries
+        comparison = None
+        if compare_start or compare_end:
+            previous = [
+                row
+                for row in await self.repo.list_gsc_rows(property_id)
+                if _in_range(str(row.get("observed_date") or ""), compare_start, compare_end)
+            ]
+            comparison = self._gsc_comparison(queries, [row for row in previous if row.get("query")])
+        return {
+            "property": property_row,
+            "connected": gsc_source_available(),
+            "search_performance_report": {
+                "clicks": analyzed["hidden_queries"]["visible_query_clicks"]
+                if not totals
+                else totals.get("clicks"),
+                "impressions": analyzed["hidden_queries"]["visible_query_impressions"]
+                if not totals
+                else totals.get("impressions"),
+                "note": "Property totals come from the supplied GSC totals when present. Visible query rows may not add up to those totals.",
+                **weighted_average_position(queries or analyzed["rows"]),
+            },
+            "query_performance_report": sorted(queries, key=lambda item: int(item.get("clicks") or 0), reverse=True),
+            "page_performance_report": sorted(pages, key=lambda item: int(item.get("clicks") or 0), reverse=True),
+            "ctr_report": [{"query": row.get("query"), "page": row.get("page"), "ctr": row.get("ctr")} for row in analyzed["rows"]],
+            "device_report": self._group_sum(analyzed["rows"], "device"),
+            "country_report": self._group_sum(analyzed["rows"], "country"),
+            "search_appearance_report": self._group_sum(analyzed["rows"], "search_appearance"),
+            "date_trends": self._group_sum(analyzed["rows"], "observed_date"),
+            "top_queries": sorted(queries, key=lambda item: int(item.get("clicks") or 0), reverse=True)[:20],
+            "top_pages": sorted(pages, key=lambda item: int(item.get("clicks") or 0), reverse=True)[:20],
+            "branded_queries": branded,
+            "non_branded_queries": non_branded,
+            "comparison": comparison,
+            "hidden_queries": analyzed["hidden_queries"],
+            "disclaimer": analyzed["disclaimer"],
+        }
+
+    def _group_sum(self, rows: list[dict[str, Any]], key: str) -> dict[str, dict[str, Any]]:
+        grouped: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            label = str(row.get(key) or "unknown")
+            bucket = grouped.setdefault(label, {"clicks": 0, "impressions": 0})
+            bucket["clicks"] += int(row.get("clicks") or 0)
+            bucket["impressions"] += int(row.get("impressions") or 0)
+            bucket.update(ctr(bucket["clicks"], bucket["impressions"]))
+        return grouped
+
+    def _gsc_comparison(self, current: list[dict[str, Any]], previous: list[dict[str, Any]]) -> dict[str, Any]:
+        def totals(rows: list[dict[str, Any]], key: str) -> dict[str, int]:
+            grouped: dict[str, int] = defaultdict(int)
+            for row in rows:
+                grouped[str(row.get(key) or "")] += int(row.get("clicks") or 0)
+            return grouped
+
+        current_queries = totals(current, "query")
+        previous_queries = totals(previous, "query")
+        current_pages = totals(current, "page")
+        previous_pages = totals(previous, "page")
+        return {
+            "declining_queries": [
+                {"query": key, "previous_clicks": previous_queries[key], "current_clicks": current_queries.get(key, 0)}
+                for key in previous_queries
+                if current_queries.get(key, 0) < previous_queries[key]
+            ],
+            "new_queries": [key for key in current_queries if key and key not in previous_queries],
+            "lost_queries": [key for key in previous_queries if key and key not in current_queries],
+            "declining_pages": [
+                {"page": key, "previous_clicks": previous_pages[key], "current_clicks": current_pages.get(key, 0)}
+                for key in previous_pages
+                if current_pages.get(key, 0) < previous_pages[key]
+            ],
+        }
+
+    async def latest_rank_position(self, user_id: str | None, domain: str, keyword: str) -> int | None:
+        if not user_id:
+            return None
+        for project in await self.repo.list_rank_projects(user_id):
+            if project.get("domain") != domain:
+                continue
+            tracked = {
+                item["normalized_keyword"]: item
+                for item in await self.repo.list_tracked_keywords(project["id"])
+            }
+            match = tracked.get(keyword)
+            if not match:
+                continue
+            latest = _latest_positions(await self.repo.list_rankings(project["id"]), domain)
+            row = latest.get(str(match["id"]))
+            if row and row.get("position") is not None and row.get("position_status") != "unavailable":
+                return int(row["position"])
+        return None
+
+    async def ranking_urls_for_domain(self, user_id: str | None, domain: str) -> dict[str, dict[str, Any]]:
+        lookup: dict[str, dict[str, Any]] = {}
+        if not user_id:
+            return lookup
+        for project in await self.repo.list_rank_projects(user_id):
+            if project.get("domain") != domain:
+                continue
+            for row in await self.repo.list_rankings(project["id"]):
+                url = row.get("ranking_url")
+                if url and url not in lookup and row.get("domain") == domain:
+                    lookup[url] = row
+        return lookup
+
+    async def import_ai_mentions(self, user_id: str, rows: list[dict[str, Any]], source: str) -> dict[str, Any]:
+        source = require_import_source(source)
+        stored = []
+        for row in rows:
+            stored.append(
+                await self.repo.add_ai_mention(
+                    user_id=user_id,
+                    project_id=row.get("project_id"),
+                    platform=row.get("platform") or "unknown",
+                    prompt=row.get("prompt") or "",
+                    mention_type=row.get("mention_type") or "brand",
+                    brand=row.get("brand"),
+                    cited_url=row.get("cited_url"),
+                    competitor=row.get("competitor"),
+                    citation=row.get("citation") or {},
+                    source=source,
+                    tracked_at=row.get("tracked_at"),
+                )
+            )
+        return {
+            "imported": len(stored),
+            "mentions": stored,
+            "disclaimer": "AI mentions are stored separately from Google ranking positions.",
+        }
+
+    async def ai_visibility(self, user_id: str) -> dict[str, Any]:
+        mentions = await self.repo.list_ai_mentions(user_id)
+        by_date: dict[str, int] = defaultdict(int)
+        platforms: dict[str, int] = defaultdict(int)
+        brand_mentions = 0
+        for item in mentions:
+            day = str(item.get("tracked_at") or "")[:10] or "unknown"
+            by_date[day] += 1
+            platforms[str(item.get("platform") or "unknown")] += 1
+            if str(item.get("mention_type") or "").lower() in {"brand", "citation"} or item.get("brand"):
+                brand_mentions += 1
+        dates = sorted(day for day in by_date if day != "unknown")
+        comparison = None
+        if len(dates) >= 2:
+            comparison = {
+                "previous_date": dates[-2],
+                "current_date": dates[-1],
+                "previous_mentions": by_date[dates[-2]],
+                "current_mentions": by_date[dates[-1]],
+                "change": by_date[dates[-1]] - by_date[dates[-2]],
+            }
+        if ai_source_available():
+            status = "connected"
+        elif mentions:
+            status = "imported"
+        else:
+            status = "unavailable"
+        return {
+            "status": status,
+            "mentions": mentions,
+            "mention_count": len(mentions),
+            "brand_mentions": brand_mentions,
+            "platforms": dict(platforms),
+            "history": [{"date": day, "mentions": by_date[day]} for day in dates],
+            "comparison": comparison,
+            "disclaimer": (
+                "AI answer mentions are stored separately from traditional Google ranking positions "
+                "and are never combined into the same ranking metric."
+            ),
+        }
+
+
+_service: KeywordResearchService | None = None
+
+
+def get_keyword_research_service() -> KeywordResearchService:
+    global _service
+    if _service is None:
+        _service = KeywordResearchService()
+    return _service
+
+
+def reset_keyword_research_service() -> KeywordResearchService:
+    global _service
+    _service = KeywordResearchService()
+    return _service

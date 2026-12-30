@@ -1,0 +1,2 @@
+-- Social Media feature tables.
+-- TODO: add CREATE TABLE statements, constraints and indexes for social_media.

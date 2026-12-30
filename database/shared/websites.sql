@@ -1,0 +1,2 @@
+-- Shared table definitions for `websites`.
+-- TODO: add CREATE TABLE statements, constraints and indexes for websites.

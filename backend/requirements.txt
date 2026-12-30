@@ -1,0 +1,16 @@
+fastapi
+uvicorn[standard]
+pydantic
+python-dotenv
+python-multipart
+supabase
+psycopg[binary]
+httpx
+httpcore
+beautifulsoup4
+lxml
+playwright
+python-jose[cryptography]
+passlib[bcrypt]
+pytest
+pytest-asyncio

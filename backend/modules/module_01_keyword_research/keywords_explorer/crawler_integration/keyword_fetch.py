@@ -1,0 +1,413 @@
+"""Module 01 customized crawler: find public URLs for a keyword and crawl them locally (bounded)."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import os
+import time
+from typing import Any, Awaitable, Callable
+from urllib.parse import parse_qsl, parse_qs, unquote, urlencode, urlparse, urlunparse
+
+import httpx
+from bs4 import BeautifulSoup
+
+from modules.module_01_keyword_research.keywords_explorer.crawler_integration.adapter import (
+    reset_crawler_adapter,
+)
+from shared.crawler.fetcher import HttpFetcher
+from shared.crawler.parser import parse_html
+from shared.crawler.runtime import get_fetcher
+from shared.crawler.store import get_store
+from shared.crawler.url_normalizer import hostname_of, normalize_url
+
+UrlFinder = Callable[[str], Awaitable[list[str]]]
+
+MAX_KEYWORD_URLS = 5
+CRAWL_MAX_URLS = 12
+CRAWL_WAIT_SECONDS = 180.0
+SEARCH_TIMEOUT_SECONDS = 12.0
+FETCH_TIMEOUT_SECONDS = 12.0
+SEARCH_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
+}
+
+_url_finder: UrlFinder | None = None
+
+
+def auto_crawl_enabled() -> bool:
+    value = os.getenv("KEYWORD_DISCOVERY_AUTO_CRAWL", "true").strip().lower()
+    return value not in {"0", "false", "no", "off"}
+
+
+def set_keyword_url_finder(finder: UrlFinder | None) -> None:
+    global _url_finder
+    _url_finder = finder
+
+
+def _unwrap_search_url(href: str) -> str | None:
+    raw = (href or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    if "duckduckgo.com" in host and parsed.path.startswith("/l/"):
+        target = parse_qs(parsed.query).get("uddg", [""])[0]
+        raw = unquote(target)
+    elif host.endswith("bing.com") and parsed.path.startswith("/ck/"):
+        encoded = parse_qs(parsed.query).get("u", [""])[0]
+        if encoded.startswith("a1"):
+            payload = encoded[2:]
+            payload += "=" * (-len(payload) % 4)
+            try:
+                raw = base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8", "ignore")
+            except Exception:
+                return None
+    normalized = normalize_url(raw)
+    if not normalized:
+        return None
+    parsed = urlparse(normalized)
+    kept = [(key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True) if key.lower() != "msockid"]
+    return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", urlencode(kept), ""))
+
+
+def _collect_urls(candidates: list[str], *, limit: int) -> list[str]:
+    urls: list[str] = []
+    blocked_hosts = ("duckduckgo.com", "bing.com", "microsoft.com")
+    for candidate in candidates:
+        normalized = _unwrap_search_url(candidate)
+        if not normalized or normalized in urls:
+            continue
+        host = (urlparse(normalized).hostname or "").lower()
+        if any(host == item or host.endswith(f".{item}") for item in blocked_hosts):
+            continue
+        urls.append(normalized)
+        if len(urls) >= limit:
+            break
+    return urls
+
+
+async def _duckduckgo_html_urls(client: httpx.AsyncClient, query: str) -> list[str]:
+    try:
+        response = await client.post("https://html.duckduckgo.com/html/", data={"q": query})
+        if response.status_code >= 400 or not response.text:
+            return []
+    except Exception:
+        return []
+    soup = BeautifulSoup(response.text, "lxml")
+    return [str(anchor.get("href") or "") for anchor in soup.select("a.result__a, a.result-link")]
+
+
+async def _duckduckgo_api_urls(client: httpx.AsyncClient, query: str) -> list[str]:
+    try:
+        response = await client.get(
+            "https://api.duckduckgo.com/",
+            params={"q": query, "format": "json", "no_html": 1, "skip_disambig": 1},
+        )
+        payload = response.json()
+    except Exception:
+        return []
+    urls: list[str] = []
+    if payload.get("AbstractURL"):
+        urls.append(str(payload["AbstractURL"]))
+    for item in payload.get("Results") or []:
+        if item.get("FirstURL"):
+            urls.append(str(item["FirstURL"]))
+    for item in payload.get("RelatedTopics") or []:
+        if item.get("FirstURL"):
+            urls.append(str(item["FirstURL"]))
+        for nested in item.get("Topics") or []:
+            if nested.get("FirstURL"):
+                urls.append(str(nested["FirstURL"]))
+    return urls
+
+
+async def _bing_html_urls(client: httpx.AsyncClient, query: str) -> list[str]:
+    try:
+        response = await client.get("https://www.bing.com/search", params={"q": query})
+        if response.status_code >= 400 or not response.text:
+            return []
+    except Exception:
+        return []
+    soup = BeautifulSoup(response.text, "lxml")
+    hrefs = [str(anchor.get("href") or "") for anchor in soup.select("li.b_algo h2 a")]
+    hrefs.extend(str(cite.get_text(" ", strip=True) or "") for cite in soup.select("li.b_algo cite"))
+    return hrefs
+
+
+async def find_keyword_urls(keyword: str, *, limit: int = MAX_KEYWORD_URLS) -> list[str]:
+    """Return public result URLs for a keyword. Tests may replace this finder."""
+    if _url_finder is not None:
+        return list(await _url_finder(keyword))[:limit]
+    query = (keyword or "").strip()
+    if not query:
+        return []
+    async with httpx.AsyncClient(timeout=SEARCH_TIMEOUT_SECONDS, follow_redirects=True, headers=SEARCH_HEADERS) as client:
+        candidates = await _duckduckgo_html_urls(client, query)
+        urls = _collect_urls(candidates, limit=limit)
+        if len(urls) < limit:
+            urls = _collect_urls(urls + await _bing_html_urls(client, query), limit=limit)
+        if len(urls) < limit:
+            urls = _collect_urls(urls + await _duckduckgo_api_urls(client, query), limit=limit)
+    return urls
+
+
+async def _indexed_seed_urls(seeds: list[str]) -> list[str]:
+    store = get_store()
+    indexed: list[str] = []
+    for seed in seeds:
+        page = await store.get_page_by_url(seed)
+        if page:
+            indexed.append(seed)
+    if indexed:
+        return indexed
+    seed_hosts = {urlparse(url).hostname for url in seeds}
+    for row in await store.list_urls():
+        url = str(row.get("normalized_url") or "")
+        host = urlparse(url).hostname or str(row.get("hostname") or "")
+        if host not in seed_hosts:
+            continue
+        page = await store.get_page_by_url(url)
+        if page:
+            indexed.append(url)
+    return indexed
+
+
+def _resolve_fetcher() -> tuple[HttpFetcher, bool]:
+    """Use injected test fetcher when present; otherwise create a local Module 01 fetcher."""
+    injected = None
+    try:
+        injected = get_fetcher("global")
+    except Exception:
+        injected = None
+    if injected is not None and hasattr(injected, "fetch"):
+        # Respect test/runtime injected fetcher (MappingFetcher/HttpFetcher).
+        return injected, False
+    return HttpFetcher(user_agent=SEARCH_HEADERS["User-Agent"], max_retries=1), True
+
+
+def _global_crawler_running() -> bool:
+    try:
+        from features.global_crawler.crawler import get_global_crawler  # optional compatibility
+        return bool(get_global_crawler().running)
+    except Exception:
+        return False
+
+
+def _module01_render_enabled() -> bool:
+    value = os.getenv("MODULE01_RENDER_FALLBACK", "true").strip().lower()
+    return value not in {"0", "false", "no", "off"}
+
+
+def _render_with_playwright_sync(url: str, *, timeout_ms: int = 20000) -> dict[str, Any] | None:
+    """Render a blocked/JS page with bundled Playwright Chromium (Module 01 local fallback)."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        return None
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                context = browser.new_context(
+                    user_agent=SEARCH_HEADERS["User-Agent"],
+                    locale="en-US",
+                    viewport={"width": 1440, "height": 900},
+                )
+                page = context.new_page()
+                response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                status_code = response.status if response is not None else 200
+                page.wait_for_timeout(600)
+                html = page.content()
+                final_url = normalize_url(page.url) or url
+                title = (page.title() or "").strip()
+                body_text = ""
+                try:
+                    body_text = (page.locator("body").inner_text(timeout=1500) or "").strip()
+                except Exception:
+                    body_text = ""
+                blocked_markers = (
+                    "access denied",
+                    "attention required",
+                    "checking your browser",
+                    "just a moment",
+                    "enable javascript and cookies",
+                    "cloudflare",
+                    "incapsula",
+                    "akamai",
+                    "pardon our interruption",
+                    "you have been blocked",
+                    "request unsuccessful",
+                )
+                lower = f"{title} {body_text[:1200]}".lower()
+                if status_code >= 400 or len(body_text) < 80 or any(marker in lower for marker in blocked_markers):
+                    return {
+                        "error": f"render_blocked_or_empty(http_{status_code})",
+                        "status_code": status_code,
+                        "title": title[:160],
+                    }
+                return {
+                    "status_code": status_code,
+                    "content": html.encode("utf-8"),
+                    "content_type": "text/html",
+                    "final_url": final_url,
+                    "method": "playwright_render",
+                }
+            finally:
+                browser.close()
+    except Exception as exc:
+        return {"error": str(exc)[:500]}
+
+
+async def _playwright_render_fallback(url: str) -> dict[str, Any] | None:
+    if not _module01_render_enabled():
+        return None
+    return await asyncio.to_thread(_render_with_playwright_sync, url)
+
+
+async def _crawl_single_url(fetcher: Any, url: str) -> dict[str, Any]:
+    """Fetch + parse + store a single URL using shared store/parser/fetcher (Module 01 local crawl)."""
+    store = get_store()
+    normalized = normalize_url(url)
+    if not normalized:
+        return {"url": url, "ok": False, "reason": "invalid_url"}
+    host = hostname_of(normalized) or urlparse(normalized).hostname or ""
+    domain = await store.upsert_domain(host) if host else None
+    await store.upsert_url(
+        normalized,
+        hostname=host,
+        scheme=urlparse(normalized).scheme,
+        domain_id=(domain or {}).get("id"),
+        crawl_status="in_progress",
+    )
+    try:
+        result = await fetcher.fetch(normalized, purpose="page")
+    except Exception as exc:
+        await store.upsert_url(normalized, crawl_status="failed", last_error=str(exc)[:500])
+        return {"url": normalized, "ok": False, "reason": f"fetch_error:{exc.__class__.__name__}"}
+
+    final_url = normalize_url(result.final_url or normalized) or normalized
+    final_host = hostname_of(final_url) or host
+    if final_host and final_host != host:
+        domain = await store.upsert_domain(final_host)
+        host = final_host
+    content_type = (getattr(result, "content_type", "") or "").lower()
+    body = getattr(result, "content", b"") or getattr(result, "body", b"") or b""
+    status_code = getattr(result, "status_code", None)
+    is_html = "html" in content_type or "xhtml" in content_type
+    if status_code is None or status_code >= 400 or not body or not is_html:
+        render_used = False
+        fallback = await _playwright_render_fallback(normalized)
+        if fallback and not fallback.get("error") and fallback.get("content"):
+            status_code = int(fallback.get("status_code") or 0) or 200
+            body = fallback["content"]
+            content_type = str(fallback.get("content_type") or "text/html")
+            final_url = str(fallback.get("final_url") or final_url)
+            final_host = hostname_of(final_url) or host
+            if final_host and final_host != host:
+                domain = await store.upsert_domain(final_host)
+                host = final_host
+            is_html = True
+            render_used = True
+            result = type(result)(
+                requested_url=normalized,
+                final_url=final_url,
+                status_code=status_code,
+                headers={"content-type": content_type},
+                content=body,
+                content_type=content_type,
+            )
+        else:
+            await store.upsert_url(
+                final_url,
+                hostname=host,
+                domain_id=(domain or {}).get("id"),
+                crawl_status="failed",
+                last_status_code=status_code,
+                last_error=getattr(result, "error", None) or ("non_html" if body and not is_html else "http_error"),
+            )
+            reason = getattr(result, "error", None) or f"http_{status_code}"
+            if fallback and fallback.get("error"):
+                reason = f"{reason}; render_fallback:{fallback['error'][:160]}"
+            return {"url": final_url, "ok": False, "reason": reason}
+
+    html = body.decode("utf-8", errors="ignore")
+    render_used = locals().get("render_used", False)
+    parsed = parse_html(html, final_url)
+    url_row = await store.upsert_url(
+        final_url,
+        hostname=host,
+        scheme=urlparse(final_url).scheme,
+        domain_id=(domain or {}).get("id"),
+        crawl_status="fetched_successfully",
+        last_status_code=status_code,
+        canonical_url=parsed.canonical_url,
+        robots_meta=parsed.robots_meta,
+    )
+    page = await store.upsert_page(
+        str(url_row["id"]),
+        http_status=status_code,
+        title=parsed.title,
+        meta_description=parsed.meta_description,
+        h1=(parsed.headings.get("h1") or [None])[0],
+        headings=parsed.headings,
+        word_count=len((parsed.title or "").split()) + len((parsed.meta_description or "").split()),
+        html=html,
+        final_url=final_url,
+        canonical_url=parsed.canonical_url,
+        robots_meta=parsed.robots_meta,
+    )
+    return {"url": final_url, "ok": True, "page_id": str((page or {}).get("id") or ""), "status_code": status_code, "method": "playwright_render" if render_used else "http"}
+
+
+async def crawl_seed_urls(urls: list[str], *, wait_seconds: float = CRAWL_WAIT_SECONDS) -> dict[str, Any]:
+    """Crawl URLs locally in Module 01 (bounded) and store indexed pages."""
+    seeds = [url for url in (normalize_url(item) for item in urls) if url][:CRAWL_MAX_URLS]
+    if not seeds:
+        return {"started": False, "seeds": [], "indexed_urls": [], "message": "No crawlable URLs were found."}
+
+    started_at = time.monotonic()
+    queued_while_running = _global_crawler_running()
+    fetcher, owns_fetcher = _resolve_fetcher()
+    results: list[dict[str, Any]] = []
+    try:
+        for seed in seeds:
+            if (time.monotonic() - started_at) > wait_seconds:
+                break
+            results.append(await _crawl_single_url(fetcher, seed))
+    finally:
+        if owns_fetcher:
+            try:
+                await fetcher.aclose()
+            except Exception:
+                pass
+
+    indexed = await _indexed_seed_urls(seeds)
+    reset_crawler_adapter()
+    ok_count = sum(1 for item in results if item.get("ok"))
+    if indexed:
+        message = f"Module 01 crawler indexed {len(indexed)} page(s) from {len(seeds)} URL(s)."
+    elif ok_count:
+        message = "Module 01 crawler fetched pages, but no indexed pages were matched."
+    else:
+        message = "Module 01 crawler could not index any pages from the selected URLs."
+    return {
+        "started": True,
+        "seeds": seeds,
+        "indexed_urls": indexed,
+        "results": results,
+        "queued_while_running": queued_while_running,
+        "message": message,
+        "crawler": "module_01_local",
+    }
+
+
+async def crawl_for_keyword(keyword: str, *, domain_url: str | None = None) -> dict[str, Any]:
+    """Find URLs for a missing keyword or domain and crawl them with Module 01 crawler."""
+    urls = [domain_url] if domain_url else await find_keyword_urls(keyword)
+    result = await crawl_seed_urls([url for url in urls if url])
+    result["keyword"] = keyword
+    result["source"] = "domain" if domain_url else "keyword_search"
+    return result

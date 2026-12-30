@@ -1,0 +1,2 @@
+-- Bot Analytics feature tables.
+-- TODO: add CREATE TABLE statements, constraints and indexes for bot_analytics.

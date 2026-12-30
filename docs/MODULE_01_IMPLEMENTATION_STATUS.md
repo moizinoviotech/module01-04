@@ -1,0 +1,153 @@
+# Module 01 — Keyword Research implementation status
+
+Last updated: 2026-12-28
+
+## Architecture
+
+Module 01 lives in `backend/modules/module_01_keyword_research/`.
+
+| Old location | New location |
+|---|---|
+| `backend/features/keywords_explorer/` | `backend/modules/module_01_keyword_research/keywords_explorer/` |
+| `backend/features/keyword_research/` | `backend/modules/module_01_keyword_research/shared_services/` plus submodule packages |
+| `backend/features/rank_tracker/` | `backend/modules/module_01_keyword_research/rank_tracker/` |
+| `backend/features/gsc_insights/` | `backend/modules/module_01_keyword_research/gsc_insights/` |
+| `backend/features/web_analytics/` | `backend/modules/module_01_keyword_research/web_analytics/` |
+| `backend/features/local_seo/` | `backend/modules/module_01_keyword_research/map_rank_tracker/` |
+
+`backend/shared/` still contains crawler, database, security/authentication, utilities, jobs, and data manager infrastructure. Shared code does not import Module 01.
+
+The shared crawler remains at `backend/shared/crawler/`. Module 01 reads crawler data through `shared_services/crawler_adapter.py`. Crawler files, crawler tables, and crawler APIs were not changed during this verification pass.
+
+Public API paths were preserved:
+
+- `/api/module-01/...`
+- `/api/v1/keywords-explorer/health`
+- `/api/v1/rank-tracker/health`
+- `/api/v1/gsc-insights/health`
+- `/api/v1/web-analytics/health`
+- `/api/v1/local-seo/health`
+
+## Current status
+
+| ID | Feature | Implemented | Tested | Verified | Missing / blocked |
+|---|---|---|---|---|---|
+| AH-I03 | Keywords Explorer | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live crawler currently has 0 stored pages, so live discovery returns the honest empty state. Search volume, CPC, clicks, traffic potential, and SERP stay unavailable until a measured source exists. Device-specific demand metrics are unavailable. |
+| AH-I04 | Rank Tracker | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live Google rankings blocked: no SERP source. Checks store `unavailable`. |
+| AH-I09 | GSC Insights | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live GSC OAuth blocked. CTR and hidden-query math work on supplied/imported rows. |
+| AH-I09 | Web Analytics | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | First-party events work independently of GA. Live GA import blocked. |
+| SE-M01 | Personal Keyword Difficulty | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live `sap.com` has no indexed pages, so personalization is limited and missing signals are listed. Ranking/backlink signals stay unavailable without sources. |
+| SE-M02 | Cannibalization Report | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live `sap.com` currently has 0 crawler pages. Detection is verified with isolated fixtures, not fake production crawler rows. |
+| SE-M07 | Map Rank Tracker | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live Maps rankings blocked. Missing cells stay `unavailable`. |
+| SE-I03 | Keyword Research / Strategy | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Volume/CPC filters now run in the backend. Live keywords currently have NULL volume/CPC, so min volume/CPC filters return an empty set unless NULL-as-zero is selected. |
+| SE-I04 | Position Tracking / AI visibility | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | AI monitoring provider blocked. Mentions stay separate from Google rankings. |
+
+Do not treat isolated fixture results as live Google, GSC, GA, Maps, or AI measurements.
+
+## Fixes applied in this verification pass
+
+- Installed Playwright Chromium 161 / revision 1260 into the configured `PLAYWRIGHT_BROWSERS_PATH`. The renderer regression test now passes. Crawler rendering code was not changed.
+- Keywords Explorer now returns stored search volume and CPC when those values exist, and `null` / `unavailable` when they do not.
+- Recalculating internal keyword difficulty no longer wipes previously stored volume or CPC.
+- SE-I03 Magic Tool and keyword list filters now apply minimum/maximum search volume, minimum/maximum CPC, minimum/maximum keyword difficulty, search intent, and market in the backend.
+- A NULL volume or CPC is excluded from numeric filters unless `treat_null_as_zero=true`.
+- The Keywords Explorer UI now sends those filter controls to the backend.
+- Imported GSC property totals are persisted so hidden/anonymized query gaps remain available on later reports. Migration: `database/migrations/007_module_01_gsc_totals.sql`.
+
+## Shared Module 01 services
+
+- Metrics, geo grids, auth, integrations, and persistence live in Module 01 `shared_services/`.
+- AH-I03 and SE-I03 share `ke_keywords`.
+- AH-I04 and SE-I04 share `kr_rank_*` tables.
+- Personal KD and cannibalization calculations live in their own submodule packages.
+- Unavailable external metrics stay `null` or `unavailable`. They are not invented.
+
+## Database verification
+
+Live project `fxoiduajfccumssiyfvg` was checked through the backend database connection.
+
+- Crawler tables present: `domains`, `urls`, `pages`, `links`, `crawl_queue`
+- Keywords Explorer tables present: 9 `ke_*` tables
+- Module 01 tables present: 26 `kr_*` tables
+- `kr_*` foreign keys: 35
+- `ke_*` foreign keys: 10
+- `kr_*` indexes: 43
+- `ke_*` indexes: 29
+- RLS enabled on all 26 `kr_*` tables
+- Every `kr_*` table has an owner or history policy
+- `kr_metric_history` has authenticated SELECT
+- `kr_gsc_properties` now stores `last_total_clicks` and `last_total_impressions`
+- Crawler tables were not altered
+- Current crawler counts: 1 domain, 1 URL, 0 stored pages
+- Historical Module 01 rows remain present, including rankings and map results
+
+User isolation is enforced in the backend and covered by API tests. The backend uses the database owner role, so application queries bypass RLS; Data API grants for anonymous users remain revoked.
+
+## Test results
+
+Executed from the repository root with pytest, plus a frontend production build.
+
+| Suite | Result |
+|---|---|
+| Playwright renderer test | 1 passed |
+| Focused Module 01 + architecture + explorer + API + filter/verification + renderer tests | 67 passed |
+| Crawler regression subset | 71 passed, 8 skipped |
+| Complete backend pytest suite | 136 passed, 10 skipped, 0 failed |
+| Frontend unit tests | No frontend test runner is configured |
+| Frontend production build | Succeeded |
+| Live API checks against `http://127.0.0.1:8000` | Health, empty discovery, applied volume/CPC filters, GSC disconnected, AI unavailable, unauthenticated rank tracker 401 |
+| Browser verification of all 9 Module 01 pages | Completed against `http://localhost:5173/` |
+
+### Skipped tests
+
+| Test | Reason |
+|---|---|
+| `tests/test_auth.py` | Placeholder: auth tests are not implemented yet |
+| `tests/test_crawler.py` | Placeholder: crawler tests are not implemented yet |
+| `tests/test_database.py` | Placeholder: database tests are not implemented yet |
+| `tests/test_projects.py` | Placeholder: projects tests are not implemented yet |
+| `tests/test_postgres_integration.py` (6 tests) | These tests still require project ref `qglahvasgmsdxnaxiltc`. The configured application database is `fxoiduajfccumssiyfvg`, so they skip. Module 01 schema was verified separately against the live application project. |
+
+No tests were skipped or removed to hide the Playwright failure. That failure was an environment/browser-install issue and is now resolved in this development environment.
+
+## Live UI observations
+
+- Keywords Explorer listed saved keywords with volume/CPC shown as unavailable.
+- Applying min volume 10 and min CPC 0.5 sent those filters to `/api/module-01/keywords` and returned the empty state because live metrics are NULL.
+- Invalid domain discovery showed `Invalid domain`.
+- `sap.com` discovery returned the honest no-crawler-data message.
+- Rank Tracker created a mobile project, stored a pending keyword, and a live check reported unavailable positions.
+- GSC Insights showed disconnected status and calculated CTR 2% from 20 clicks / 1000 impressions.
+- Web Analytics recorded a first-party page view while GA import remained disconnected.
+- Personal KD listed missing signals for a domain with no indexed pages.
+- Cannibalization reported that no indexed pages were found and did not start a crawl.
+- Map Rank Tracker opened a 5x5 grid with radius 3 km and unavailable cells.
+- Keyword Strategy Builder loaded saved lists and strategies.
+- AI Search Visibility reported unavailable status and kept mentions separate from Google rankings.
+
+## Blocked external integrations
+
+- Google Search Console OAuth
+- Google Analytics import
+- Google SERP / ranking provider
+- Google Maps ranking provider
+- AI search monitoring provider
+
+These adapters report `disconnected` or `unavailable` and never invent data.
+
+Playwright Chromium is installed in this development environment. Other machines still need:
+
+```bash
+python -m playwright install chromium
+```
+
+## Final confirmation
+
+1. `shared/` contains common infrastructure only.
+2. `modules/` contains the independent Module 01 package.
+3. Module 01 remains independently organized. Folders were not restructured in this pass.
+4. The shared crawler remains independent and functional.
+5. Module 01 APIs and frontend work against the current package.
+6. Postgres integration works for the application project `fxoiduajfccumssiyfvg`.
+7. Available tests were executed. Live Google/GSC/GA/Maps/AI measurements remain blocked by missing authorized sources.
+8. Module 02 was not started.

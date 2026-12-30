@@ -1,0 +1,2 @@
+-- Web Analytics tables are owned by Module 01.
+-- See database/features/keyword_research.sql
