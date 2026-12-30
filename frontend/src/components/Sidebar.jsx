@@ -1,11 +1,11 @@
 import Icon from './Icon'
-import { sidebar } from '../data'
+import { sidebar as defaultSidebar } from '../data'
 
-export default function Sidebar() {
+export default function Sidebar({ sections = defaultSidebar, activeView, onSelect }) {
   return (
     <aside className="side">
-      {sidebar.map((sec, i) => (
-        <section key={i} className="sec">
+      {sections.map((sec, i) => (
+        <section key={sec.title || i} className="sec">
           {sec.title && (
             <div className="sec-row">
               <span>{sec.title}</span>
@@ -15,8 +15,11 @@ export default function Sidebar() {
           {sec.note && <div className="side-row note">{sec.note}</div>}
           {sec.items.map((it) => {
             const item = typeof it === 'string' ? { label: it } : it
-            return (
-              <a key={item.label} href="#" className={'side-row' + (item.active ? ' on' : '')} title={item.label}>
+            const isActive = activeView ? item.view === activeView : Boolean(item.active)
+            const clickable = Boolean(item.view && onSelect)
+            const cls = 'side-row' + (isActive ? ' on' : '')
+            const content = (
+              <>
                 <span>{item.label}</span>
                 {item.icon && <Icon n={item.icon} s={12} className="row-ic" />}
                 {item.isNew && (
@@ -24,6 +27,24 @@ export default function Sidebar() {
                     <span>New</span>
                   </span>
                 )}
+              </>
+            )
+            if (clickable) {
+              return (
+                <button
+                  key={item.label}
+                  type="button"
+                  className={cls}
+                  title={item.label}
+                  onClick={() => onSelect(item.view)}
+                >
+                  {content}
+                </button>
+              )
+            }
+            return (
+              <a key={item.label} href={item.href || '#'} className={cls} title={item.label}>
+                {content}
               </a>
             )
           })}

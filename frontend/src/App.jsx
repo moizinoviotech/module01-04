@@ -1,5 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Header from './components/Header'
+import Sidebar from './components/Sidebar'
+import { moduleSidebars } from './data'
 import './module01.css'
 
 const NAV = [
@@ -13,6 +15,30 @@ const NAV = [
   ['strategy', 'Keyword Strategy Builder'],
   ['ai', 'AI Search Visibility'],
 ]
+
+const MODULES = {
+  m1: {
+    name: 'Keyword Research',
+    eyebrow: 'Module 01',
+    description: 'Explore keywords, track rankings, and measure search performance.',
+    defaultView: 'explorer',
+    views: NAV,
+  },
+  m2: {
+    name: 'Backlinks',
+    eyebrow: 'Module 02',
+    description: 'Review backlink strength, risks, prospects, and link-building reports.',
+    defaultView: 'dr-ur',
+    views: [
+      ['dr-ur', 'DR & UR'],
+      ['unlinked', 'Unlinked Mentions & Prospects'],
+      ['backlink-gap', 'Backlink Intelligence & Content Gap'],
+      ['authority', 'Authority Score & Network Graph'],
+      ['risk-outreach', 'Backlink Risk & Outreach'],
+      ['link-reports', 'Backlink & Link Building Reports'],
+    ],
+  },
+}
 
 function sessionId() {
   let value = localStorage.getItem('kr_session')
@@ -77,7 +103,21 @@ function Metric({ label, value }) {
   )
 }
 
+function ModulePlaceholder({ title, items }) {
+  return (
+    <section className="kr-card">
+      <h2>{title}</h2>
+      <p className="kr-muted">Module 02 (Backlinks) is added. This section will be connected next.</p>
+      <ul className="kr-list">
+        {items.map((item) => <li key={item}>{item}</li>)}
+      </ul>
+    </section>
+  )
+}
+
 export default function App() {
+  const [moduleId, setModuleId] = useState('m1')
+  const moduleDef = MODULES[moduleId]
   const [view, setView] = useState(() => {
     const initial = window.location.hash.replace('#', '')
     return NAV.some(([id]) => id === initial) ? initial : 'explorer'
@@ -97,16 +137,16 @@ export default function App() {
   }, [loadIntegrations])
 
   useEffect(() => {
-    loadIntegrations()
-  }, [view, loadIntegrations])
+    if (moduleId === 'm1') loadIntegrations()
+  }, [view, moduleId, loadIntegrations])
 
   useEffect(() => {
-    const label = NAV.find(([id]) => id === view)?.[1] || 'Keyword Research'
-    document.title = `${label} - Module 01 Keyword Research`
-    if (window.location.hash !== `#${view}`) window.history.replaceState(null, '', `#${view}`)
-  }, [view])
+    const label = moduleDef.views.find(([id]) => id === view)?.[1] || moduleDef.name
+    document.title = `${label} - ${moduleDef.name}`
+  }, [view, moduleDef])
 
   useEffect(() => {
+    if (moduleId !== 'm1') return
     const onHash = () => {
       const next = window.location.hash.replace('#', '')
       if (NAV.some(([id]) => id === next)) {
@@ -116,44 +156,56 @@ export default function App() {
     }
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
+  }, [moduleId])
+
+  const selectView = useCallback((id) => {
+    setView(id)
+    setSeen((current) => {
+      if (current.has(id)) return current
+      const next = new Set(current)
+      next.add(id)
+      return next
+    })
   }, [])
+
+  const selectModule = useCallback((nextModule) => {
+    const next = MODULES[nextModule]
+    if (!next) return
+    setModuleId(nextModule)
+    setView(next.defaultView)
+    setSeen(new Set([next.defaultView]))
+    setError('')
+  }, [])
+
+  const activeViews = moduleDef.views
+  const ActiveComponent = VIEW_COMPONENTS[view] || (() => null)
 
   return (
     <div className="app">
-      <Header />
-      <div className="kr-shell">
-        <nav className="kr-nav">
-          {NAV.map(([id, label]) => (
-            <button
-              key={id}
-              className={view === id ? 'on' : ''}
-              type="button"
-              onClick={() => {
-                setView(id)
-                setSeen((current) => {
-                  if (current.has(id)) return current
-                  const next = new Set(current)
-                  next.add(id)
-                  return next
-                })
-              }}
-            >
-              {label}
-            </button>
-          ))}
-        </nav>
+      <Header activeModule={moduleId} onModuleChange={selectModule} />
+      <div className="shell">
+        <Sidebar sections={moduleSidebars[moduleId]} activeView={view} onSelect={selectView} />
         <main className="kr-main">
-          <div className="kr-card">
-            {error && <p className="kr-error">{error}</p>}
-            {integrations && (
-              <p className="kr-muted">
-                External sources: GSC {integrations.providers.google_search_console.status}, GA {integrations.providers.google_analytics.status}, SERP {integrations.providers.serp_rankings.status}, Maps {integrations.providers.google_maps_rankings.status}, AI {integrations.providers.ai_search_monitoring.status}. Unavailable metrics stay empty.
-              </p>
-            )}
+          <div className="kr-page-head">
+            <div>
+              <p className="kr-eyebrow">{moduleDef.eyebrow}</p>
+              <h1 className="kr-page-title">{moduleDef.name}</h1>
+              <p className="kr-muted">{moduleDef.description}</p>
+            </div>
           </div>
-          {NAV.map(([id]) => {
+          {moduleId === 'm1' && (
+            <div className="kr-card">
+              {error && <p className="kr-error">{error}</p>}
+              {integrations && (
+                <p className="kr-muted">
+                  External sources: GSC {integrations.providers.google_search_console.status}, GA {integrations.providers.google_analytics.status}, SERP {integrations.providers.serp_rankings.status}, Maps {integrations.providers.google_maps_rankings.status}, AI {integrations.providers.ai_search_monitoring.status}. Unavailable metrics stay empty.
+                </p>
+              )}
+            </div>
+          )}
+          {activeViews.map(([id]) => {
             if (!seen.has(id)) return null
-            const View = VIEW_COMPONENTS[id]
+            const View = VIEW_COMPONENTS[id] || (() => null)
             return (
               <div key={id} hidden={view !== id}>
                 <View integrations={integrations} />
@@ -2079,6 +2131,48 @@ function AiVisibility() {
   )
 }
 
+function DrUr() {
+  return <ModulePlaceholder title="DR & UR" items={[
+    'Show separate domain and page scores with provider, scale, and observation date.',
+    'Withhold unlicensed scores.',
+  ]} />
+}
+
+function UnlinkedMentions() {
+  return <ModulePlaceholder title="Unlinked Mentions & Prospects" items={[
+    'Find pages that mention a brand without linking to it or link to competing sites.',
+    'Remove an existing link from the unlinked list and deduplicate prospects by domain.',
+  ]} />
+}
+
+function BacklinkGap() {
+  return <ModulePlaceholder title="Backlink Intelligence & Content Gap" items={[
+    'Track new/lost/broken links, link types, internal/outgoing links, linked domains, keyword gaps, and prospect filters.',
+    'A removed link appears as lost after recheck. A competitor-only keyword appears once in the gap report.',
+  ]} />
+}
+
+function AuthorityNetwork() {
+  return <ModulePlaceholder title="Authority Score & Network Graph" items={[
+    'Show Authority Score with source/scale, referring IPs, and network graph relationships.',
+    'Open a network node to inspect referring domains and IP diversity.',
+  ]} />
+}
+
+function RiskOutreach() {
+  return <ModulePlaceholder title="Backlink Risk & Outreach" items={[
+    'Flag risky links for human review and manage outreach prospects.',
+    'A flagged link queues a review. It cannot trigger removal or outreach without approval.',
+  ]} />
+}
+
+function LinkReports() {
+  return <ModulePlaceholder title="Backlink & Link Building Reports" items={[
+    'Show backlink trends, indexed pages/outbound links, bulk analysis, and related profile reports.',
+    'Reconcile a bulk report against single-domain results for the same index snapshot.',
+  ]} />
+}
+
 const VIEW_COMPONENTS = {
   explorer: Explorer,
   rank: RankTracker,
@@ -2089,4 +2183,10 @@ const VIEW_COMPONENTS = {
   map: MapRank,
   strategy: Strategy,
   ai: AiVisibility,
+  'dr-ur': DrUr,
+  unlinked: UnlinkedMentions,
+  'backlink-gap': BacklinkGap,
+  authority: AuthorityNetwork,
+  'risk-outreach': RiskOutreach,
+  'link-reports': LinkReports,
 }

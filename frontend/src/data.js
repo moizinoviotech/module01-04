@@ -1,51 +1,75 @@
 export const topNav = [
-  { label: 'Dashboard' },
-  { label: 'Brand Radar' },
-  { label: 'AI Content Helper' },
-  { label: 'SMM' },
-  { label: 'Traffic Explorer', isNew: true },
-  { label: 'Site Explorer', active: true },
-  { label: 'Keywords Explorer' },
-  { label: 'Content Explorer' },
-  { label: 'Site Audit' },
+  { label: 'Keyword Research', module: 'm1', active: true },
+  { label: 'Backlinks', module: 'm2' },
 ]
 
 export const rail = [
-  { label: 'Brand Radar', icon: 'radar', link: true },
-  { label: 'Site Explorer', icon: 'globe', link: true, active: true },
-  { label: 'Traffic Explorer', icon: 'eye', link: true },
-  { label: 'Web Analytics', icon: 'bars' },
-  { label: 'Bot Analytics', icon: 'bot' },
-  { label: 'Site Audit', icon: 'audit' },
-  { label: 'Rank Tracker', icon: 'trend' },
-  { label: 'GSC Insights', icon: 'gsc' },
+  { label: 'Keyword Research', icon: 'gsc', link: true, active: true },
+  { label: 'Backlinks', icon: 'trend', link: true },
 ]
 
-export const sidebar = [
-  {
-    items: [
-      { label: 'Overview', active: true },
-      { label: 'Page inspect', icon: 'SearchLink' },
-      'Site structure',
-      'Calendar',
-      'Opportunities',
-    ],
-  },
-  { title: 'Traffic Analytics', note: 'Moved to:', items: [{ label: 'Traffic Explorer', isNew: true }] },
-  { title: 'Competitive analysis', caret: true, items: ['Content gap', 'Link intersect'] },
-  {
-    title: 'Backlink profile',
-    caret: true,
-    items: ['Backlinks', 'Broken backlinks', 'Referring domains', 'Anchors', 'Linking authors', 'Referring IPs'],
-  },
-  {
-    title: 'Organic search',
-    caret: true,
-    items: ['Organic keywords', 'Organic positions', 'Top pages', 'Organic competitors', { label: 'Keyword lists', isNew: true }],
-  },
-  { title: 'Paid search', caret: true, items: ['Paid keywords', 'Ads', 'Paid pages'] },
-  { title: 'Pages', caret: true, items: ['Best by links', 'Crawled pages'] },
-  { title: 'Outgoing links', caret: true, items: ['Linked domains', 'Outgoing anchors', 'Outgoing links'] },
-  { title: 'Internal links', caret: true, items: ['Internal links', 'Most linked pages', 'Internal anchors'] },
-  { title: 'Legacy', caret: true, items: ['Paid keywords', 'Ads', 'Paid pages'] },
-]
+export const moduleSidebars = {
+  m1: [
+    {
+      title: 'Keyword research',
+      caret: true,
+      items: [
+        { label: 'Keywords Explorer', view: 'explorer', active: true },
+        { label: 'Keyword Strategy Builder', view: 'strategy' },
+        { label: 'Personal Keyword Difficulty', view: 'pkd' },
+      ],
+    },
+    {
+      title: 'Rank tracking',
+      caret: true,
+      items: [
+        { label: 'Rank Tracker', view: 'rank' },
+        { label: 'AI Search Visibility', view: 'ai' },
+        { label: 'Map Rank Tracker', view: 'map' },
+      ],
+    },
+    {
+      title: 'Optimization',
+      caret: true,
+      items: [
+        { label: 'Cannibalization Report', view: 'cannibal' },
+      ],
+    },
+    {
+      title: 'Performance',
+      caret: true,
+      items: [
+        { label: 'GSC Insights', view: 'gsc' },
+        { label: 'Web Analytics', view: 'analytics' },
+      ],
+    },
+  ],
+  m2: [
+    {
+      title: 'Backlinks',
+      caret: true,
+      items: [
+        { label: 'DR & UR', view: 'dr-ur', active: true },
+        { label: 'Unlinked Mentions & Prospects', view: 'unlinked' },
+        { label: 'Backlink Intelligence & Content Gap', view: 'backlink-gap' },
+      ],
+    },
+    {
+      title: 'Authority & risk',
+      caret: true,
+      items: [
+        { label: 'Authority Score & Network Graph', view: 'authority' },
+        { label: 'Backlink Risk & Outreach', view: 'risk-outreach' },
+      ],
+    },
+    {
+      title: 'Reports',
+      caret: true,
+      items: [
+        { label: 'Backlink & Link Building Reports', view: 'link-reports' },
+      ],
+    },
+  ],
+}
+
+export const sidebar = moduleSidebars.m1
