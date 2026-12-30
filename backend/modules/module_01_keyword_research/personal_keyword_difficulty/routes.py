@@ -20,3 +20,13 @@ async def personal_kd(payload: PersonalKdRequest, user: dict[str, Any] = Depends
         return await get_keyword_research_service().personal_kd(str(user["id"]), payload.domain, payload.keyword)
     except (Module01Error, ModuleRepositoryError) as exc:
         raise http_error(exc) from exc
+
+
+@router.get("/personal-kd/history")
+async def personal_kd_history(
+    domain: str | None = None, user: dict[str, Any] = Depends(require_user)
+) -> dict[str, Any]:
+    try:
+        return await get_keyword_research_service().personal_kd_history(str(user["id"]), domain)
+    except (Module01Error, ModuleRepositoryError) as exc:
+        raise http_error(exc) from exc

@@ -158,3 +158,45 @@ def test_ai_visibility_rejects_fabricated_import(client):
     status = client.get("/api/module-01/ai-visibility", headers=headers)
     assert status.status_code == 200
     assert status.json()["status"] == "unavailable"
+
+
+def test_personal_kd_history_supports_prioritization(client):
+    headers = auth_header(client)
+    first = client.post(
+        "/api/module-01/personal-kd",
+        json={"domain": "coffee.example", "keyword": "coffee"},
+        headers=headers,
+    )
+    assert first.status_code == 200
+    second = client.post(
+        "/api/module-01/personal-kd",
+        json={"domain": "coffee.example", "keyword": "espresso beans"},
+        headers=headers,
+    )
+    assert second.status_code == 200
+    history = client.get("/api/module-01/personal-kd/history", headers=headers)
+    assert history.status_code == 200
+    payload = history.json()
+    assert payload["count"] >= 2
+    keywords = {item["keyword"] for item in payload["items"]}
+    assert "coffee" in keywords
+    assert "espresso beans" in keywords
+    for item in payload["items"]:
+        general = item["general_kd"]
+        personal = item["personal_kd"]
+        if general is not None and personal is not None:
+            assert item["personal_delta"] == round(general - personal, 2)
+    filtered = client.get(
+        "/api/module-01/personal-kd/history",
+        params={"domain": "coffee.example"},
+        headers=headers,
+    )
+    assert filtered.status_code == 200
+    assert all(item["domain"] == "coffee.example" for item in filtered.json()["items"])
+    unknown = client.get(
+        "/api/module-01/personal-kd/history",
+        params={"domain": "other.example"},
+        headers=headers,
+    )
+    assert unknown.status_code == 200
+    assert unknown.json()["items"] == []

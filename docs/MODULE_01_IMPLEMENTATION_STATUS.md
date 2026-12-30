@@ -1,6 +1,6 @@
 # Module 01 — Keyword Research implementation status
 
-Last updated: 2026-12-28
+Last updated: 2026-12-30
 
 ## Architecture
 
@@ -32,12 +32,12 @@ Public API paths were preserved:
 
 | ID | Feature | Implemented | Tested | Verified | Missing / blocked |
 |---|---|---|---|---|---|
-| AH-I03 | Keywords Explorer | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live crawler currently has 0 stored pages, so live discovery returns the honest empty state. Search volume, CPC, clicks, traffic potential, and SERP stay unavailable until a measured source exists. Device-specific demand metrics are unavailable. |
-| AH-I04 | Rank Tracker | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live Google rankings blocked: no SERP source. Checks store `unavailable`. |
+| AH-I03 | Keywords Explorer | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Crawler now has 159 stored pages. Search volume, CPC, clicks, traffic potential, and SERP stay unavailable until a measured source exists. Device-specific demand metrics are unavailable. |
+| AH-I04 | Rank Tracker | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Tracker workflow is complete. New live Google checks are blocked because `SERP_API_KEY` is empty. Stored earlier checks can still display. |
 | AH-I09 | GSC Insights | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live GSC OAuth blocked. CTR and hidden-query math work on supplied/imported rows. |
 | AH-I09 | Web Analytics | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | First-party events work independently of GA. Live GA import blocked. |
-| SE-M01 | Personal Keyword Difficulty | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live `sap.com` has no indexed pages, so personalization is limited and missing signals are listed. Ranking/backlink signals stay unavailable without sources. |
-| SE-M02 | Cannibalization Report | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live `sap.com` currently has 0 crawler pages. Detection is verified with isolated fixtures, not fake production crawler rows. |
+| SE-M01 | Personal Keyword Difficulty | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live Intel run measured topical, ranking, internal-link, and backlink signals. Ranking strength still depends on a stored Rank Tracker check for that domain and keyword. |
+| SE-M02 | Cannibalization Report | Partial | Isolated fixtures + live API/UI | Browser, API, and tests | API/UI/review flow works. Live detection is unreliable: `rust-lang.org` produced 64 high cases from shared brand titles and footer headings. |
 | SE-M07 | Map Rank Tracker | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live Maps rankings blocked. Missing cells stay `unavailable`. |
 | SE-I03 | Keyword Research / Strategy | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Volume/CPC filters now run in the backend. Live keywords currently have NULL volume/CPC, so min volume/CPC filters return an empty set unless NULL-as-zero is selected. |
 | SE-I04 | Position Tracking / AI visibility | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | AI monitoring provider blocked. Mentions stay separate from Google rankings. |
@@ -78,7 +78,7 @@ Live project `fxoiduajfccumssiyfvg` was checked through the backend database con
 - `kr_metric_history` has authenticated SELECT
 - `kr_gsc_properties` now stores `last_total_clicks` and `last_total_impressions`
 - Crawler tables were not altered
-- Current crawler counts: 1 domain, 1 URL, 0 stored pages
+- Current crawler counts on 2026-12-30: 211 domains, 1442 URLs, 159 stored pages, 4535 links
 - Historical Module 01 rows remain present, including rankings and map results
 
 User isolation is enforced in the backend and covered by API tests. The backend uses the database owner role, so application queries bypass RLS; Data API grants for anonymous users remain revoked.
@@ -129,7 +129,7 @@ No tests were skipped or removed to hide the Playwright failure. That failure wa
 
 - Google Search Console OAuth
 - Google Analytics import
-- Google SERP / ranking provider
+- Google SERP / ranking provider (`SERP_API_KEY` empty on 2026-12-30)
 - Google Maps ranking provider
 - AI search monitoring provider
 

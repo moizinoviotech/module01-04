@@ -742,19 +742,68 @@ function websiteHost(value) {
   }
 }
 
+function rankCell(position, status) {
+  if (position != null) return <strong>#{position}</strong>
+  if (status === 'not_in_top_results') return '—'
+  return '—'
+}
+
+function changeCell(change) {
+  if (change == null) return '—'
+  if (change > 0) return <span className="kr-ok">+{change}</span>
+  if (change < 0) return <span className="kr-error-inline">{change}</span>
+  return '0'
+}
+
+function tagsCell(tags, groupName) {
+  const list = Array.isArray(tags) ? tags.filter(Boolean) : []
+  const parts = [...list]
+  if (groupName) parts.push(`group:${groupName}`)
+  return parts.join(', ') || '—'
+}
+
+const SERP_FEATURE_LABELS = {
+  featured_snippet: 'Featured snippet',
+  knowledge_graph: 'Knowledge graph',
+  people_also_ask: 'People also ask',
+  local_pack: 'Local pack',
+  ads: 'Ads',
+  shopping: 'Shopping',
+  video: 'Video',
+  top_stories: 'Top stories',
+  twitter: 'Twitter',
+}
+
+function serpFeatureLabel(value) {
+  const raw = String(value || '').trim()
+  if (!raw) return ''
+  if (SERP_FEATURE_LABELS[raw]) return SERP_FEATURE_LABELS[raw]
+  return raw.replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase())
+}
+
+function yesNoCell(value) {
+  if (value == null || value === '') return 'unavailable'
+  if (value === true || value === 'true' || value === 'True' || value === 1 || value === '1') return 'Yes'
+  if (value === false || value === 'false' || value === 'False' || value === 0 || value === '0') return 'No'
+  return String(value)
+}
+
 const RankTracker = memo(function RankTracker({ integrations }) {
   const [form, setForm] = useState({ domain: '', device: 'desktop', country: 'US', city: '', language: 'en', search_engine: 'google' })
   const [keyword, setKeyword] = useState('')
+  const [bulkKeywords, setBulkKeywords] = useState('')
   const [tags, setTags] = useState('core')
   const [groupName, setGroupName] = useState('')
   const [competitor, setCompetitor] = useState('')
   const [threshold, setThreshold] = useState(10)
   const [project, setProject] = useState(null)
   const [projects, setProjects] = useState([])
+  const [tracked, setTracked] = useState({ items: [], competitors: [] })
   const [reports, setReports] = useState(null)
   const [alerts, setAlerts] = useState(null)
   const [aiData, setAiData] = useState(null)
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const [loading, setLoading] = useState(false)
   const serpConnected = Boolean(integrations?.providers?.serp_rankings?.connected)
 
@@ -796,8 +845,17 @@ const RankTracker = memo(function RankTracker({ integrations }) {
     const host = websiteHost(website)
     const existing = projects.find((item) => websiteHost(item.domain) === host && (item.device || 'desktop') === form.device)
     if (existing) {
-      applyProject(existing)
-      return existing
+      const updated = await api(`/api/module-01/rank-tracker/projects/${existing.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          country: form.country,
+          city: form.city || null,
+          language: form.language,
+          device: form.device,
+        }),
+      })
+      applyProject(updated)
+      return updated
     }
     const created = await api('/api/module-01/rank-tracker/projects', {
       method: 'POST',
@@ -819,6 +877,7 @@ const RankTracker = memo(function RankTracker({ integrations }) {
     try {
       const created = await ensureProject()
       await refresh(created)
+      setNotice(created.city ? `Saved location: ${created.city}, ${created.country || 'US'}.` : `Saved location: ${created.country || 'US'}.`)
     } catch (err) {
       setError(err.message)
     } finally {
@@ -858,16 +917,25 @@ const RankTracker = memo(function RankTracker({ integrations }) {
     }
     setLoading(true)
     setError('')
+    setNotice('')
     try {
       const target = await ensureProject()
       await api(`/api/module-01/rank-tracker/projects/${target.id}/keywords`, {
         method: 'POST',
         body: JSON.stringify({ keyword, tags: tags.split(',').map((item) => item.trim()).filter(Boolean), group_name: groupName || null }),
       })
+      if (competitor.trim()) {
+        await api(`/api/module-01/rank-tracker/projects/${target.id}/competitors`, {
+          method: 'POST',
+          body: JSON.stringify({ domain: competitor }),
+        })
+        setCompetitor('')
+      }
       const data = await api(`/api/module-01/rank-tracker/projects/${target.id}/check`, { method: 'POST' })
       setKeyword('')
       await refresh(target)
       if (data.status === 'unavailable' || data.status === 'empty') setError(data.message)
+      else if (data.location_warning) setNotice(data.location_warning)
     } catch (err) {
       setError(err.message)
     } finally {
@@ -877,14 +945,112 @@ const RankTracker = memo(function RankTracker({ integrations }) {
 
   async function addCompetitor(event) {
     event.preventDefault()
-    if (!project) return
+    if (!competitor.trim()) {
+      setError('Enter a competitor website first.')
+      return
+    }
     try {
-      await api(`/api/module-01/rank-tracker/projects/${project.id}/competitors`, {
+      const target = project || await ensureProject()
+      await api(`/api/module-01/rank-tracker/projects/${target.id}/competitors`, {
         method: 'POST',
         body: JSON.stringify({ domain: competitor }),
       })
       setCompetitor('')
+      await refresh(target)
+      setNotice('Competitor saved. Click Recheck saved keywords to collect its Google position from the same searches.')
+    } catch (err) {
+      setError(err.message)
+    }
+  }
+
+  async function addBulkKeywords(event) {
+    event.preventDefault()
+    const keywords = bulkKeywords.split(/\n|,/).map((item) => item.trim()).filter(Boolean)
+    if (!keywords.length) {
+      setError('Enter one or more keywords, one per line.')
+      return
+    }
+    setLoading(true)
+    setError('')
+    try {
+      const target = project || await ensureProject()
+      await api(`/api/module-01/rank-tracker/projects/${target.id}/keywords/bulk`, {
+        method: 'POST',
+        body: JSON.stringify({
+          keywords,
+          tags: tags.split(',').map((item) => item.trim()).filter(Boolean),
+          group_name: groupName || null,
+        }),
+      })
+      setBulkKeywords('')
+      await refresh(target)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  async function deleteKeyword(keywordId) {
+    if (!project) return
+    const removed = (tracked.items || []).find((item) => String(item.id) === String(keywordId))
+    try {
+      await api(`/api/module-01/rank-tracker/projects/${project.id}/keywords/${keywordId}`, { method: 'DELETE' })
       await refresh()
+      setNotice(removed?.keyword
+        ? `Removed "${removed.keyword}". The next search will skip this keyword unless you enter it again.`
+        : 'Keyword removed. The next search will skip it unless you enter it again.')
+    } catch (err) {
+      setError(err.message)
+    }
+  }
+
+  async function deleteCompetitor(competitorId) {
+    if (!project) return
+    const removed = (tracked.competitors || []).find((item) => String(item.id) === String(competitorId))
+    try {
+      await api(`/api/module-01/rank-tracker/projects/${project.id}/competitors/${competitorId}`, { method: 'DELETE' })
+      if (removed?.domain && websiteHost(competitor) === websiteHost(removed.domain)) setCompetitor('')
+      await refresh()
+      setNotice(removed?.domain
+        ? `Removed competitor "${removed.domain}". The next search will skip this competitor unless you enter it again.`
+        : 'Competitor removed. The next search will skip it unless you enter it again.')
+    } catch (err) {
+      setError(err.message)
+    }
+  }
+
+  async function deleteWebsite(projectId) {
+    const removed = projects.find((item) => String(item.id) === String(projectId))
+    try {
+      await api(`/api/module-01/rank-tracker/projects/${projectId}`, { method: 'DELETE' })
+      const remaining = await loadProjects()
+      const removedWasActive = project?.id === projectId
+      if (removedWasActive) {
+        const next = remaining[0]
+        if (next) {
+          applyProject(next)
+          await refresh(next)
+        } else {
+          setProject(null)
+          setReports(null)
+          setAlerts(null)
+          setTracked({ items: [], competitors: [] })
+          sessionStorage.removeItem('kr_rank_project')
+        }
+      }
+      if (removed?.domain && websiteHost(form.domain) === websiteHost(removed.domain)) {
+        const stillSaved = remaining.some((item) => websiteHost(item.domain) === websiteHost(removed.domain))
+        if (!stillSaved) {
+          setForm((current) => ({
+            ...current,
+            domain: removedWasActive ? (remaining[0]?.domain || '') : '',
+          }))
+        }
+      }
+      setNotice(removed?.domain
+        ? `Removed saved website "${removed.domain}". Save the website again if you want to track it.`
+        : 'Saved website removed.')
     } catch (err) {
       setError(err.message)
     }
@@ -898,9 +1064,11 @@ const RankTracker = memo(function RankTracker({ integrations }) {
     setError('')
     setLoading(true)
     try {
-      const data = await api(`/api/module-01/rank-tracker/projects/${project.id}/check`, { method: 'POST' })
-      await refresh()
+      const target = await ensureProject()
+      const data = await api(`/api/module-01/rank-tracker/projects/${target.id}/check`, { method: 'POST' })
+      await refresh(target)
       if (data.status === 'unavailable' || data.status === 'empty') setError(data.message)
+      else if (data.location_warning) setNotice(data.location_warning)
     } catch (err) {
       setError(err.message)
     } finally {
@@ -924,13 +1092,15 @@ const RankTracker = memo(function RankTracker({ integrations }) {
 
   async function refresh(target = project) {
     if (!target) return
-    const [data, alertData, ai] = await Promise.all([
+    const [data, alertData, keywordData, ai] = await Promise.all([
       api(`/api/module-01/rank-tracker/projects/${target.id}/reports`),
       api(`/api/module-01/rank-tracker/projects/${target.id}/alerts`),
+      api(`/api/module-01/rank-tracker/projects/${target.id}/keywords`),
       api('/api/module-01/ai-visibility').catch(() => null),
     ])
     setReports(data)
     setAlerts(alertData)
+    setTracked({ items: keywordData.items || [], competitors: keywordData.competitors || [] })
     setAiData(ai)
   }
 
@@ -939,11 +1109,11 @@ const RankTracker = memo(function RankTracker({ integrations }) {
   return (
     <section className="kr-card">
       <h2>Rank Tracker</h2>
-      <p className="kr-lead">See where your website appears on Google for a keyword. Enter your website and a keyword, then click Check rank.</p>
+      <p className="kr-lead">Track Google positions for your website and competitors. Enter a website and keyword, then click Check rank. One Google search is used per keyword, and every tracked domain is looked up in those same results.</p>
       <div className="kr-banner">
-        Your website is saved so Rank Tracker knows which domain to look for in Google results. After it searches the keyword, it finds this website in the top 100 and shows the position and ranking page.
+        Your website is saved so Rank Tracker knows which domain to look for in Google top 100. Competitor websites are matched in the same search results. Positions are never invented.
       </div>
-      <form className="kr-simple" onSubmit={checkRank}>
+      <form className="kr-simple kr-rank-form" onSubmit={checkRank}>
         <label className="kr-field">
           <span>Your website</span>
           <input value={form.domain} onChange={(e) => setForm({ ...form, domain: e.target.value })} placeholder="apple.com" />
@@ -954,28 +1124,68 @@ const RankTracker = memo(function RankTracker({ integrations }) {
           <input value={keyword} onChange={(e) => setKeyword(e.target.value)} placeholder="iphone" />
           <small>The Google search you want to check, for example iphone or macbook air.</small>
         </label>
+        <label className="kr-field">
+          <span>Competitor website</span>
+          <input value={competitor} onChange={(e) => setCompetitor(e.target.value)} placeholder="samsung.com, optional" />
+          <small>Optional. Check rank also finds this domain in the same Google results.</small>
+        </label>
         <button className="btn pri" type="submit" disabled={loading}>{loading ? 'Checking…' : 'Check rank'}</button>
       </form>
       {error && !reports && <p className="kr-error">{error}</p>}
+      {notice && <p className="kr-banner ok">{notice}</p>}
       {projects.length > 0 && (
         <div className="kr-saved">
           <span>Saved websites</span>
           <div className="kr-row">
             {projects.map((item) => (
-              <button
-                key={item.id}
-                className={`btn${project?.id === item.id ? ' on' : ''}`}
-                type="button"
-                onClick={() => { applyProject(item); refresh(item) }}
-              >
-                {item.domain}
-              </button>
+              <span key={item.id} className={`kr-chip${project?.id === item.id ? ' on' : ''}`}>
+                <button
+                  className="kr-link"
+                  type="button"
+                  onClick={() => { applyProject(item); setNotice(''); refresh(item) }}
+                >
+                  {item.domain}
+                </button>
+                <button className="kr-link" type="button" onClick={() => deleteWebsite(item.id)}>Remove</button>
+              </span>
             ))}
           </div>
+          <small className="kr-muted">Remove a saved website here before searching. Click a website name to track it.</small>
         </div>
       )}
       {project && (
-        <p className="kr-muted">Now tracking <strong>{project.domain}</strong>. Add another keyword and click Check rank to track more searches for this website.</p>
+        <div className="kr-row">
+          <p className="kr-muted">Now tracking <strong>{project.domain}</strong>{project.device ? ` · ${project.device}` : ''}{project.country ? ` · ${project.country}` : ''}{project.city ? ` · ${project.city}` : ''}. Recheck uses every saved keyword for this website.</p>
+          <button className="btn" type="button" onClick={check} disabled={loading}>Recheck saved keywords</button>
+        </div>
+      )}
+      {tracked.items.length > 0 && (
+        <div className="kr-saved">
+          <span>Saved keywords</span>
+          <div className="kr-row">
+            {tracked.items.map((item) => (
+              <span key={item.id} className="kr-chip">
+                {item.keyword}
+                <button className="kr-link" type="button" onClick={() => deleteKeyword(item.id)}>Remove</button>
+              </span>
+            ))}
+          </div>
+          <small className="kr-muted">Remove a keyword here before searching. Check rank and Recheck search every keyword that is still saved.</small>
+        </div>
+      )}
+      {tracked.competitors.length > 0 && (
+        <div className="kr-saved">
+          <span>Competitors</span>
+          <div className="kr-row">
+            {tracked.competitors.map((item) => (
+              <span key={item.id} className="kr-chip">
+                {item.domain}
+                <button className="kr-link" type="button" onClick={() => deleteCompetitor(item.id)}>Remove</button>
+              </span>
+            ))}
+          </div>
+          <small className="kr-muted">Remove a competitor here before searching. Recheck looks up every competitor that is still saved.</small>
+        </div>
       )}
       <details className="kr-details">
         <summary>More options</summary>
@@ -997,14 +1207,17 @@ const RankTracker = memo(function RankTracker({ integrations }) {
           <input value={groupName} onChange={(e) => setGroupName(e.target.value)} placeholder="Group" />
           <button className="btn" type="submit">Save website</button>
           <button className="btn" type="button" onClick={addKeyword}>Add keyword only</button>
-          <button className="btn" type="button" onClick={check}>Recheck saved keywords</button>
+        </form>
+        <form className="kr-row" onSubmit={addBulkKeywords}>
+          <textarea className="kr-textarea" rows="3" style={{ width: '100%', minWidth: '100%' }} value={bulkKeywords} onChange={(e) => setBulkKeywords(e.target.value)} placeholder="Add several keywords, one per line" />
+          <button className="btn" type="submit" disabled={loading}>Add keywords</button>
+        </form>
+        <form className="kr-row" onSubmit={addCompetitor}>
+          <input value={competitor} onChange={(e) => setCompetitor(e.target.value)} placeholder="Competitor website" />
+          <button className="btn" type="submit">Add competitor</button>
         </form>
         {project && (
           <>
-            <form className="kr-row" onSubmit={addCompetitor}>
-              <input value={competitor} onChange={(e) => setCompetitor(e.target.value)} placeholder="Competitor website" />
-              <button className="btn" type="submit">Add competitor</button>
-            </form>
             <form className="kr-row" onSubmit={createAlert}>
               <input type="number" value={threshold} onChange={(e) => setThreshold(e.target.value)} />
               <button className="btn" type="submit">Create ranking alert</button>
@@ -1019,7 +1232,7 @@ const RankTracker = memo(function RankTracker({ integrations }) {
           </>
         )}
       </details>
-      <Status loading={loading} error="" empty={!reports ? 'Enter your website and a keyword, then click Check rank.' : ''}>
+      <Status loading={loading && !reports} error="" empty={!reports ? 'Enter your website and a keyword, then click Check rank.' : ''}>
         {reports && (
           <>
             {error && <p className="kr-error">{error}</p>}
@@ -1029,18 +1242,46 @@ const RankTracker = memo(function RankTracker({ integrations }) {
                 {serpConnected ? ' Live Google positions are available.' : ' Positions stay empty until a ranking source is connected.'}
               </div>
             )}
+            <div className="kr-metrics">
+              <Metric label="Top-ten coverage" value={`${reports.top_ten_coverage?.top_ten_coverage ?? 'unavailable'}%`} />
+              <Metric label="Weighted visibility" value={reports.visibility_report?.weighted_visibility} />
+              <Metric label="Tracked keywords" value={reports.tracked_keyword_count ?? 0} />
+            </div>
+            <p className="kr-muted">{reports.disclaimer}</p>
             <h3>Results for {project?.domain || form.domain || 'your website'}</h3>
             {(reports.current_ranking_report || []).length ? (
             <div className="kr-table-wrap">
             <table className="kr-table">
-              <thead><tr><th>Keyword</th><th>Position</th><th>Status</th><th>Ranking page</th></tr></thead>
+              <thead>
+                <tr>
+                  <th>Keyword</th>
+                  <th>Tags</th>
+                  <th>Position</th>
+                  <th>Change</th>
+                  <th>Status</th>
+                  <th>Ranking page</th>
+                  {(reports.competitors || tracked.competitors || []).map((item) => (
+                    <th key={item.domain}>{item.domain}</th>
+                  ))}
+                  <th></th>
+                </tr>
+              </thead>
               <tbody>
                 {reports.current_ranking_report.map((row) => (
-                  <tr key={row.keyword}>
+                  <tr key={row.id || row.keyword}>
                     <td><strong>{row.keyword}</strong></td>
-                    <td>{row.position == null ? '—' : <strong>#{row.position}</strong>}</td>
+                    <td>{tagsCell(row.tags, row.group_name)}</td>
+                    <td>{rankCell(row.position, row.position_status)}</td>
+                    <td>{changeCell(row.change)}</td>
                     <td title={row.position_status === 'not_in_top_results' ? 'This website was not found in Google top 100 for this keyword.' : undefined}><StatusPill value={row.position_status} /></td>
-                    <td>{row.ranking_url || '—'}</td>
+                    <td>{row.ranking_url ? <a className="kr-link" href={row.ranking_url} target="_blank" rel="noreferrer">{row.ranking_url}</a> : '—'}</td>
+                    {(row.competitors || []).map((item) => (
+                      <td key={`${row.keyword}-${item.domain}`} title={item.ranking_url || item.position_status}>
+                        {rankCell(item.position, item.position_status)}
+                        {item.position == null && item.position_status ? <div className="kr-muted">{item.position_status === 'not_in_top_results' ? 'Not in top 100' : item.position_status}</div> : null}
+                      </td>
+                    ))}
+                    <td>{row.id ? <button className="kr-link" type="button" onClick={() => deleteKeyword(row.id)}>Remove</button> : null}</td>
                   </tr>
                 ))}
               </tbody>
@@ -1049,43 +1290,78 @@ const RankTracker = memo(function RankTracker({ integrations }) {
             ) : (
               <p className="kr-muted">No results yet. Enter a keyword and click Check rank.</p>
             )}
+            <h3>Competitor comparison</h3>
+            {(reports.competitor_comparison_report || []).length ? (
+              <div className="kr-table-wrap"><table className="kr-table">
+                <thead><tr><th>Domain</th><th>Top-ten coverage</th><th>Weighted visibility</th></tr></thead>
+                <tbody>
+                  {reports.competitor_comparison_report.map((row) => (
+                    <tr key={row.domain}>
+                      <td>{row.domain}{row.domain === project?.domain ? ' (you)' : ''}</td>
+                      <td>{row.top_ten_coverage ?? 'unavailable'}%</td>
+                      <td>{row.weighted_visibility ?? 'unavailable'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table></div>
+            ) : <p className="kr-muted">Add a competitor and recheck to compare coverage and visibility.</p>}
+            <h3>Share of Voice</h3>
+            <p>{Object.entries(reports.share_of_voice_report?.share_of_voice || {}).map(([key, value]) => `${key}: ${value ?? 'unavailable'}%`).join(' · ') || 'unavailable'}</p>
+            <h3>SERP features &amp; featured snippets</h3>
+            {reports.serp_features_report.length ? (
+              <div className="kr-table-wrap"><table className="kr-table">
+                <thead><tr><th>Keyword</th><th>SERP features</th><th>Featured snippet</th><th>Local pack</th></tr></thead>
+                <tbody>
+                  {reports.serp_features_report.map((row) => (
+                    <tr key={row.keyword}>
+                      <td>{row.keyword}</td>
+                      <td>{(row.serp_features || []).map(serpFeatureLabel).filter(Boolean).join(', ') || 'none'}</td>
+                      <td>{yesNoCell(row.featured_snippet)}</td>
+                      <td>{yesNoCell(row.local_pack)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table></div>
+            ) : (
+              <p className="kr-muted">No SERP features stored yet. Check a keyword to collect them.</p>
+            )}
+            <h3>Tagged groups</h3>
+            {Object.keys(reports.tagged_keyword_group_report || {}).length ? (
+              <div className="kr-table-wrap"><table className="kr-table">
+                <thead><tr><th>Tag or group</th><th>Keywords</th></tr></thead>
+                <tbody>
+                  {Object.entries(reports.tagged_keyword_group_report).map(([key, rows]) => (
+                    <tr key={key}>
+                      <td>{key}</td>
+                      <td>{(rows || []).map((item) => `${item.keyword}${item.position != null ? ` #${item.position}` : ''}`).join(', ')}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table></div>
+            ) : <p className="kr-muted">No tags or groups yet.</p>}
             <details className="kr-details">
-              <summary>More reports</summary>
-              <div className="kr-metrics">
-                <Metric label="Top-ten coverage" value={`${reports.top_ten_coverage.top_ten_coverage ?? 'unavailable'}%`} />
-                <Metric label="Weighted visibility" value={reports.visibility_report.weighted_visibility} />
-              </div>
-              <p className="kr-muted">{reports.disclaimer}</p>
+              <summary>History, distribution, alerts, and formulas</summary>
               <h3>Position changes</h3>
               <p>{reports.position_changes_report.length ? reports.position_changes_report.map((row) => `${row.keyword}: ${row.change ?? 'unavailable'}`).join(' · ') : 'No comparable dated history yet.'}</p>
               <h3>Ranking distribution</h3>
-              <p>{Object.entries(reports.ranking_distribution_report).map(([key, value]) => `${key}: ${value}`).join(' · ')}</p>
-              <h3>Competitor comparison</h3>
-              <p>{reports.competitor_comparison_report.map((row) => `${row.domain}: coverage ${row.top_ten_coverage ?? 'unavailable'}%, visibility ${row.weighted_visibility ?? 'unavailable'}`).join(' · ')}</p>
-              <h3>Share of Voice</h3>
-              <p>{Object.entries(reports.share_of_voice_report.share_of_voice || {}).map(([key, value]) => `${key}: ${value ?? 'unavailable'}%`).join(' · ') || 'unavailable'}</p>
-              <h3>SERP features &amp; featured snippets</h3>
-              {reports.serp_features_report.length ? (
+              <p>{Object.entries(reports.ranking_distribution_report || {}).map(([key, value]) => `${key}: ${value}`).join(' · ')}</p>
+              <h3>History</h3>
+              {(reports.ranking_history_report || []).length ? (
                 <div className="kr-table-wrap"><table className="kr-table">
-                  <thead><tr><th>Keyword</th><th>SERP features</th><th>Featured snippet</th><th>Local pack</th></tr></thead>
+                  <thead><tr><th>Checked at</th><th>Domain</th><th>Position</th><th>Status</th><th>Source</th></tr></thead>
                   <tbody>
-                    {reports.serp_features_report.map((row) => (
-                      <tr key={row.keyword}>
-                        <td>{row.keyword}</td>
-                        <td>{(row.serp_features || []).join(', ') || 'none'}</td>
-                        <td>{row.featured_snippet == null ? 'unavailable' : String(row.featured_snippet)}</td>
-                        <td>{row.local_pack == null ? 'unavailable' : String(row.local_pack)}</td>
+                    {reports.ranking_history_report.slice(0, 40).map((row) => (
+                      <tr key={row.id}>
+                        <td>{row.checked_at}</td>
+                        <td>{row.domain}</td>
+                        <td>{row.position ?? '—'}</td>
+                        <td>{row.position_status}</td>
+                        <td>{row.source}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table></div>
-              ) : (
-                <p className="kr-muted">No SERP features stored yet. Check a keyword to collect them.</p>
-              )}
-              <h3>Tagged groups</h3>
-              <p>{Object.keys(reports.tagged_keyword_group_report).join(', ') || 'none'}</p>
-              <h3>History rows</h3>
-              <p>{reports.ranking_history_report.length} dated ranking observations stored.</p>
+              ) : <p className="kr-muted">No dated ranking observations stored.</p>}
               <h3>Alerts &amp; threshold crossings</h3>
               {alerts ? (
                 <>
@@ -1365,20 +1641,34 @@ function PersonalKd() {
   const [keyword, setKeyword] = useState('')
   const [result, setResult] = useState(null)
   const [error, setError] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [history, setHistory] = useState([])
+  async function loadHistory() {
+    try { setHistory((await api('/api/module-01/personal-kd/history')).items || []) } catch { setHistory([]) }
+  }
+  useEffect(() => { loadHistory() }, [])
   async function run(event) {
     event.preventDefault()
-    try { setResult(await api('/api/module-01/personal-kd', { method: 'POST', body: JSON.stringify({ domain, keyword }) })) } catch (err) { setError(err.message) }
+    setLoading(true)
+    try {
+      setResult(await api('/api/module-01/personal-kd', { method: 'POST', body: JSON.stringify({ domain, keyword }) }))
+      setError('')
+      await loadHistory()
+    } catch (err) { setError(err.message) }
+    setLoading(false)
   }
   return (
     <section className="kr-card">
       <h2>Personal Keyword Difficulty &amp; Topical Authority</h2>
-      <p className="kr-muted">Enter a domain and one query to compare the general difficulty estimate with site-specific inputs and ranking strength.</p>
+      <p className="kr-muted">Enter a domain and one query to compare the general difficulty estimate with site-specific inputs and ranking strength. Missing domain or query pages are crawled first.</p>
       <form className="kr-row" onSubmit={run}>
         <input value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="Domain" />
         <input value={keyword} onChange={(e) => setKeyword(e.target.value)} placeholder="Keyword" />
-        <button className="btn pri" type="submit">Calculate</button>
+        <button className="btn pri" type="submit" disabled={loading}>{loading ? 'Crawling and calculating…' : 'Calculate'}</button>
       </form>
       {error && <p className="kr-error">{error}</p>}
+      {result?.crawl?.message && <div className="kr-banner">{result.crawl.message}</div>}
+      {result?.link_harvest?.stored_links > 0 && <div className="kr-banner">{result.link_harvest.message}</div>}
       {result && (
         <>
           <div className="kr-metrics">
@@ -1407,10 +1697,34 @@ function PersonalKd() {
             matched keyword tokens = {result.site_inputs?.matched_keyword_tokens ?? 0}/{result.site_inputs?.keyword_tokens ?? 0},
             internal links = {result.site_inputs?.internal_links ?? 0},
             referring domains = {result.site_inputs?.referring_domains ?? 'unavailable'},
-            latest rank position = {result.site_inputs?.latest_rank_position ?? 'unavailable'}.
+            latest rank position = {result.site_inputs?.latest_rank_position ?? (result.site_inputs?.ranking_status === 'not_in_top_results' ? 'not in top 100' : 'unavailable')}.
           </p>
           <p className="kr-muted">Missing signals: {(result.missing_signals || []).join(', ') || 'none'}</p>
           <p className="kr-muted">{result.disclaimer} {result.topical_authority?.disclaimer}</p>
+        </>
+      )}
+      {history.length > 0 && (
+        <>
+          <h3>Saved queries — realistic terms first</h3>
+          <table className="kr-table">
+            <thead>
+              <tr><th>Keyword</th><th>Domain</th><th>General KD</th><th>Personal KD</th><th>Easier by</th><th>Topical relevance</th><th>Ranking strength</th><th>Missing signals</th></tr>
+            </thead>
+            <tbody>
+              {history.map((item) => (
+                <tr key={item.id}>
+                  <td>{item.keyword}</td>
+                  <td>{item.domain}</td>
+                  <td>{item.general_kd ?? 'unavailable'}</td>
+                  <td>{item.personal_kd ?? 'unavailable'}</td>
+                  <td>{item.personal_delta ?? 'unavailable'}</td>
+                  <td>{item.topical_relevance ?? 'unavailable'}</td>
+                  <td>{item.ranking_strength ?? 'unavailable'}</td>
+                  <td>{(item.missing_signals || []).join(', ') || 'none'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </>
       )}
     </section>
@@ -1424,6 +1738,14 @@ function Cannibal() {
   const [message, setMessage] = useState('')
   const [crawlMessage, setCrawlMessage] = useState('')
   const [error, setError] = useState('')
+  async function loadCases(filterDomain) {
+    const query = filterDomain ? `?domain=${encodeURIComponent(filterDomain)}` : ''
+    const data = await api(`/api/module-01/cannibalization${query}`)
+    setCases(data.cases || [])
+  }
+  useEffect(() => {
+    loadCases('').catch(() => setCases([]))
+  }, [])
   async function crawlPages(event) {
     event.preventDefault()
     setError(''); setCrawlMessage('')
@@ -1440,14 +1762,30 @@ function Cannibal() {
     event.preventDefault()
     try {
       const data = await api('/api/module-01/cannibalization/run', { method: 'POST', body: JSON.stringify({ domain }) })
-      setCases(data.cases || [])
       setMessage(data.message || '')
+      setError('')
+      await loadCases(domain)
     } catch (err) { setError(err.message) }
   }
   async function review(id, review_status) {
     await api(`/api/module-01/cannibalization/${id}`, { method: 'PATCH', body: JSON.stringify({ review_status, notes: 'Reviewed in UI' }) })
-    const data = await api(`/api/module-01/cannibalization?domain=${encodeURIComponent(domain)}`)
-    setCases(data.cases || [])
+    await loadCases(domain)
+  }
+  const severityRank = { high: 0, medium: 1, low: 2 }
+  const statusRank = { open: 0, reviewed: 1, dismissed: 2 }
+  const sorted = [...cases].sort(
+    (a, b) =>
+      (statusRank[a.review_status] ?? 3) - (statusRank[b.review_status] ?? 3)
+      || (severityRank[a.severity] ?? 3) - (severityRank[b.severity] ?? 3)
+      || (b.similarity || 0) - (a.similarity || 0)
+  )
+  const openCases = cases.filter((item) => item.review_status === 'open')
+  const summary = {
+    high: openCases.filter((item) => item.severity === 'high').length,
+    medium: openCases.filter((item) => item.severity === 'medium').length,
+    low: openCases.filter((item) => item.severity === 'low').length,
+    reviewed: cases.filter((item) => item.review_status === 'reviewed').length,
+    dismissed: cases.filter((item) => item.review_status === 'dismissed').length,
   }
   return (
     <section className="kr-card">
@@ -1463,8 +1801,16 @@ function Cannibal() {
       {crawlMessage && <div className="kr-banner">{crawlMessage}</div>}
       {message && <div className="kr-banner">{message}</div>}
       {error && <p className="kr-error">{error}</p>}
+      {cases.length > 0 && (
+        <div className="kr-banner">
+          <strong>{openCases.length} open case{openCases.length === 1 ? '' : 's'}</strong>
+          {' · '}high {summary.high}, medium {summary.medium}, low {summary.low}
+          {' · '}reviewed {summary.reviewed}, dismissed {summary.dismissed}
+          {domain && <>{' · '}filtered to {domain}</>}
+        </div>
+      )}
       {!cases.length && <p className="kr-muted">No cannibalization cases loaded. Shared keywords alone are not treated as cannibalization.</p>}
-      {cases.map((item) => (
+      {sorted.map((item) => (
         <div key={item.id} className="kr-card">
           <strong>{item.keyword}</strong> · {item.domain} · {item.severity} · {item.review_status}
           <p>Similarity: {item.similarity}. First detected: {item.first_detected_at}. Last detected: {item.last_detected_at}.</p>

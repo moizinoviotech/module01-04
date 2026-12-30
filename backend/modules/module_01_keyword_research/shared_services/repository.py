@@ -82,6 +82,38 @@ class MemoryModuleRepository:
         record = self.rank_projects.get(project_id)
         return deepcopy(record) if record else None
 
+    async def update_rank_project(self, project_id: str, **fields: Any) -> dict[str, Any] | None:
+        record = self.rank_projects.get(project_id)
+        if not record:
+            return None
+        for key in ("name", "country", "city", "language", "search_engine", "device"):
+            if key in fields and fields[key] is not None:
+                record[key] = fields[key]
+        if "city" in fields:
+            record["city"] = fields.get("city") or None
+        record["updated_at"] = _now()
+        return deepcopy(record)
+
+    async def delete_rank_project(self, project_id: str) -> bool:
+        if project_id not in self.rank_projects:
+            return False
+        self.rank_projects.pop(project_id, None)
+        self.tracked_keywords = {
+            key: item for key, item in self.tracked_keywords.items() if item.get("project_id") != project_id
+        }
+        self.competitors = {
+            key: item for key, item in self.competitors.items() if item.get("project_id") != project_id
+        }
+        self.rankings = [row for row in self.rankings if row.get("project_id") != project_id]
+        alert_ids = {key for key, item in self.alerts.items() if item.get("project_id") == project_id}
+        self.alerts = {key: item for key, item in self.alerts.items() if item.get("project_id") != project_id}
+        self.alert_events = [
+            event
+            for event in self.alert_events
+            if event.get("project_id") != project_id and str(event.get("alert_id") or "") not in alert_ids
+        ]
+        return True
+
     async def add_tracked_keyword(self, **fields: Any) -> dict[str, Any]:
         for item in self.tracked_keywords.values():
             if item["project_id"] == fields["project_id"] and item["normalized_keyword"] == fields["normalized_keyword"]:
@@ -103,6 +135,31 @@ class MemoryModuleRepository:
 
     async def list_competitors(self, project_id: str) -> list[dict[str, Any]]:
         return [deepcopy(item) for item in self.competitors.values() if item["project_id"] == project_id]
+
+    async def delete_tracked_keyword(self, project_id: str, keyword_id: str) -> bool:
+        record = self.tracked_keywords.get(keyword_id)
+        if not record or record.get("project_id") != project_id:
+            return False
+        self.tracked_keywords.pop(keyword_id, None)
+        self.rankings = [row for row in self.rankings if str(row.get("tracked_keyword_id")) != str(keyword_id)]
+        for alert in self.alerts.values():
+            if str(alert.get("tracked_keyword_id") or "") == str(keyword_id):
+                alert["tracked_keyword_id"] = None
+        self.alert_events = [event for event in self.alert_events if str(event.get("tracked_keyword_id") or "") != str(keyword_id)]
+        return True
+
+    async def delete_competitor(self, project_id: str, competitor_id: str) -> bool:
+        record = self.competitors.get(competitor_id)
+        if not record or record.get("project_id") != project_id:
+            return False
+        domain = record.get("domain")
+        self.competitors.pop(competitor_id, None)
+        self.rankings = [
+            row
+            for row in self.rankings
+            if not (row.get("project_id") == project_id and row.get("domain") == domain)
+        ]
+        return True
 
     async def add_ranking(self, **fields: Any) -> dict[str, Any]:
         checked_at = fields.get("checked_at") or _now()
@@ -267,6 +324,18 @@ class MemoryModuleRepository:
         record = {"id": _id(), "calculated_at": _now(), **fields}
         self.personal_kd.append(record)
         return deepcopy(record)
+
+    async def list_personal_kd(
+        self, user_id: str | None, domain: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        records = [
+            deepcopy(item)
+            for item in self.personal_kd
+            if (user_id is None or str(item.get("user_id")) == str(user_id))
+            and (domain is None or item.get("domain") == domain)
+        ]
+        records.sort(key=lambda item: str(item.get("calculated_at") or ""), reverse=True)
+        return records[:limit]
 
     async def upsert_cannibal_case(self, **fields: Any) -> dict[str, Any]:
         for case in self.cannibal_cases.values():
@@ -546,6 +615,53 @@ class PostgresModuleRepository(MemoryModuleRepository):
     async def get_rank_project(self, project_id: str) -> dict[str, Any] | None:
         return await self._run(self._fetchone, "SELECT * FROM kr_rank_projects WHERE id = %s", (project_id,))
 
+    async def update_rank_project(self, project_id: str, **fields: Any) -> dict[str, Any] | None:
+        current = await self.get_rank_project(project_id)
+        if not current:
+            return None
+        city = fields["city"] if "city" in fields else current.get("city")
+        row = await self._run(
+            self._fetchone,
+            """
+            UPDATE kr_rank_projects
+            SET name = %s,
+                country = %s,
+                city = %s,
+                language = %s,
+                search_engine = %s,
+                device = %s,
+                updated_at = NOW()
+            WHERE id = %s
+            RETURNING *
+            """,
+            (
+                fields.get("name") or current.get("name"),
+                fields.get("country") or current.get("country") or "US",
+                city or None,
+                fields.get("language") or current.get("language") or "en",
+                fields.get("search_engine") or current.get("search_engine") or "google",
+                fields.get("device") or current.get("device") or "desktop",
+                project_id,
+            ),
+        )
+        return row
+
+    async def delete_rank_project(self, project_id: str) -> bool:
+        current = await self.get_rank_project(project_id)
+        if not current:
+            return False
+        await self._run(self._execute, "DELETE FROM kr_alert_events WHERE project_id = %s", (project_id,))
+        await self._run(self._execute, "DELETE FROM kr_alerts WHERE project_id = %s", (project_id,))
+        await self._run(self._execute, "DELETE FROM kr_rankings WHERE project_id = %s", (project_id,))
+        await self._run(self._execute, "DELETE FROM kr_competitors WHERE project_id = %s", (project_id,))
+        await self._run(self._execute, "DELETE FROM kr_tracked_keywords WHERE project_id = %s", (project_id,))
+        row = await self._run(
+            self._fetchone,
+            "DELETE FROM kr_rank_projects WHERE id = %s RETURNING id",
+            (project_id,),
+        )
+        return bool(row)
+
     async def add_tracked_keyword(self, **fields: Any) -> dict[str, Any]:
         row = await self._run(
             self._fetchone,
@@ -595,6 +711,29 @@ class PostgresModuleRepository(MemoryModuleRepository):
             "SELECT * FROM kr_competitors WHERE project_id = %s ORDER BY domain",
             (project_id,),
         )
+
+    async def delete_tracked_keyword(self, project_id: str, keyword_id: str) -> bool:
+        row = await self._run(
+            self._fetchone,
+            "DELETE FROM kr_tracked_keywords WHERE id = %s AND project_id = %s RETURNING id",
+            (keyword_id, project_id),
+        )
+        return bool(row)
+
+    async def delete_competitor(self, project_id: str, competitor_id: str) -> bool:
+        row = await self._run(
+            self._fetchone,
+            "DELETE FROM kr_competitors WHERE id = %s AND project_id = %s RETURNING domain",
+            (competitor_id, project_id),
+        )
+        if not row:
+            return False
+        await self._run(
+            self._execute,
+            "DELETE FROM kr_rankings WHERE project_id = %s AND domain = %s",
+            (project_id, row.get("domain")),
+        )
+        return True
 
     async def add_ranking(self, **fields: Any) -> dict[str, Any]:
         row = await self._run(
@@ -895,6 +1034,21 @@ class PostgresModuleRepository(MemoryModuleRepository):
             ),
         )
         return row or fields
+
+    async def list_personal_kd(
+        self, user_id: str | None, domain: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        clauses = ["user_id = %s"]
+        params: list[Any] = [user_id]
+        if domain:
+            clauses.append("domain = %s")
+            params.append(domain)
+        params.append(limit)
+        return await self._run(
+            self._fetchall,
+            f"SELECT * FROM kr_personal_kd WHERE {' AND '.join(clauses)} ORDER BY calculated_at DESC LIMIT %s",
+            tuple(params),
+        )
 
     async def upsert_cannibal_case(self, **fields: Any) -> dict[str, Any]:
         row = await self._run(

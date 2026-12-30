@@ -140,6 +140,12 @@ def test_rank_tracker_competitors_sov_serp_and_unavailable_state(client):
     checked = client.post(f"/api/module-01/rank-tracker/projects/{project['id']}/check", headers=headers)
     assert checked.json()["status"] == "unavailable"
     assert all(row["position"] is None for row in checked.json()["results"])
+    assert {row["domain"] for row in checked.json()["results"]} == {"coffee.example", "tea.example"}
+    pending = client.get(f"/api/module-01/rank-tracker/projects/{project['id']}/reports", headers=headers).json()
+    pending_row = next(row for row in pending["current_ranking_report"] if row["keyword"] == "coffee beans")
+    assert pending_row["competitors"][0]["domain"] == "tea.example"
+    assert pending_row["competitors"][0]["position"] is None
+    assert pending_row["competitors"][0]["position_status"] == "unavailable"
     imported = client.post(
         f"/api/module-01/rank-tracker/projects/{project['id']}/rankings/import",
         json={
@@ -169,6 +175,8 @@ def test_rank_tracker_competitors_sov_serp_and_unavailable_state(client):
     assert reports["share_of_voice_report"]["share_of_voice"]
     assert reports["visibility_report"]["weighted_visibility"] != reports["top_ten_coverage"]["top_ten_coverage"]
     assert len(reports["competitor_comparison_report"]) == 2
+    coffee_row = next(row for row in reports["current_ranking_report"] if row["keyword"] == "coffee beans")
+    assert coffee_row["competitors"][0]["position"] == 5
 
 
 def test_gsc_and_first_party_analytics_reports(client):

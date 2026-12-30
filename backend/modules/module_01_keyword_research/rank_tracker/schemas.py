@@ -14,8 +14,23 @@ class RankProjectRequest(BaseModel):
     device: str = "desktop"
 
 
+class RankProjectUpdateRequest(BaseModel):
+    name: str | None = None
+    country: str | None = None
+    city: str | None = None
+    language: str | None = None
+    search_engine: str | None = None
+    device: str | None = None
+
+
 class TrackKeywordRequest(BaseModel):
     keyword: str
+    tags: list[str] = Field(default_factory=list)
+    group_name: str | None = None
+
+
+class TrackKeywordsRequest(BaseModel):
+    keywords: list[Any] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
     group_name: str | None = None
 

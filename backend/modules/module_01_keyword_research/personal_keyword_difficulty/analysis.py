@@ -5,14 +5,15 @@ from typing import Any
 
 from modules.module_01_keyword_research.keywords_explorer.crawler_integration.data_processor import page_search_blob
 from modules.module_01_keyword_research.keywords_explorer.keyword_difficulty import (
-    _referring_domains,
     calculate_difficulty,
-    index_links_by_target,
 )
+from shared.crawler.url_normalizer import normalize_url
 from modules.module_01_keyword_research.keywords_explorer.text_utils import (
     content_tokens,
     domain_matches,
     phrase_matches,
+    token_matches_vocabulary,
+    url_hostname,
     url_matches_domain,
 )
 
@@ -25,8 +26,9 @@ def _page_relevance(keyword: str, page: dict[str, Any]) -> float:
         return 75.0
     if phrase_matches(keyword, page.get("body_text")):
         return 40.0
-    tokens = set(content_tokens(keyword))
-    if tokens and tokens <= set(content_tokens(page_search_blob(page))):
+    tokens = content_tokens(keyword)
+    blob_tokens = set(content_tokens(page_search_blob(page)))
+    if tokens and all(token_matches_vocabulary(token, blob_tokens) for token in tokens):
         return 30.0
     return 0.0
 
@@ -37,6 +39,7 @@ def calculate_personal_kd(
     pages: list[dict[str, Any]],
     links: list[dict[str, Any]],
     ranking_position: int | None = None,
+    ranking_status: str | None = None,
 ) -> dict[str, Any]:
     """Personalized difficulty using domain-specific signals. Not a renamed general KD."""
     domain_pages = [
@@ -62,8 +65,9 @@ def calculate_personal_kd(
     ) if domain_pages else 0.0
     keyword_tokens = content_tokens(keyword)
     corpus_tokens = set(content_tokens(" ".join(page_search_blob(page) for page in domain_pages)))
+    matched_keyword_tokens = sum(1 for token in keyword_tokens if token_matches_vocabulary(token, corpus_tokens))
     if domain_pages and keyword_tokens:
-        topical = round((sum(1 for token in keyword_tokens if token in corpus_tokens) / len(keyword_tokens)) * 100.0, 2)
+        topical = round((matched_keyword_tokens / len(keyword_tokens)) * 100.0, 2)
     else:
         topical = 0.0
     internal_links = [
@@ -73,14 +77,36 @@ def calculate_personal_kd(
         and url_matches_domain(link.get("target_url"), domain)
     ]
     internal_strength = min(100.0, len(internal_links) * 8.0) if domain_pages else None
-    domain_urls = {str(page.get("url") or "") for page in domain_pages if page.get("url")}
-    referring_score, referring_meta = _referring_domains(
-        domain_urls,
-        links,
-        index_links_by_target(links),
-    )
-    backlink_strength = referring_score if referring_meta.get("status") == "measured" else None
-    ranking_strength = None if ranking_position is None else max(0.0, 100.0 - ((ranking_position - 1) * 4.0))
+    referring_hosts: set[str] = set()
+    inbound_links = 0
+    for link in links:
+        source = normalize_url(str(link.get("source_url") or "")) or str(link.get("source_url") or "")
+        target = normalize_url(str(link.get("target_url") or "")) or str(link.get("target_url") or "")
+        if not source or not target:
+            continue
+        if url_matches_domain(target, domain) and not url_matches_domain(source, domain):
+            inbound_links += 1
+            host = url_hostname(source)
+            if host:
+                referring_hosts.add(host)
+    if not domain_pages:
+        backlink_strength = None
+        referring_meta = {"status": "unavailable", "referring_domains": None, "matched_links": 0}
+    elif not links:
+        backlink_strength = None
+        referring_meta = {"status": "unavailable", "reason": "no_crawler_link_records", "referring_domains": None, "matched_links": 0}
+    else:
+        backlink_strength = min(100.0, len(referring_hosts) * 10.0)
+        referring_meta = {
+            "status": "measured",
+            "referring_domains": len(referring_hosts),
+            "matched_links": inbound_links,
+        }
+    ranking_strength = None
+    if ranking_position is not None:
+        ranking_strength = max(0.0, 100.0 - ((ranking_position - 1) * 4.0))
+    elif ranking_status == "not_in_top_results":
+        ranking_strength = 0.0
 
     factors = {
         "general_kd": {
@@ -88,9 +114,18 @@ def calculate_personal_kd(
             "status": "internal_estimate" if general["difficulty"] is not None else "unavailable",
             "method": general["difficulty_method"],
         },
-        "topical_relevance": {"value": topical, "status": "measured" if domain_pages else "unavailable"},
-        "content_relevance": {"value": content_relevance, "status": "measured" if domain_pages else "unavailable"},
-        "title_heading_relevance": {"value": title_heading, "status": "measured" if domain_pages else "unavailable"},
+        "topical_relevance": {
+            "value": topical if domain_pages else None,
+            "status": "measured" if domain_pages else "unavailable",
+        },
+        "content_relevance": {
+            "value": content_relevance if domain_pages else None,
+            "status": "measured" if domain_pages else "unavailable",
+        },
+        "title_heading_relevance": {
+            "value": title_heading if domain_pages else None,
+            "status": "measured" if domain_pages else "unavailable",
+        },
         "internal_linking": {
             "value": internal_strength,
             "status": "measured" if internal_strength is not None else "unavailable",
@@ -143,10 +178,11 @@ def calculate_personal_kd(
     site_inputs = {
         "indexed_domain_pages": len(domain_pages),
         "keyword_tokens": len(keyword_tokens),
-        "matched_keyword_tokens": sum(1 for token in keyword_tokens if token in corpus_tokens),
+        "matched_keyword_tokens": matched_keyword_tokens,
         "internal_links": len(internal_links),
-        "referring_domains": (referring_meta or {}).get("referring_domains"),
+        "referring_domains": None if not domain_pages else (referring_meta or {}).get("referring_domains"),
         "latest_rank_position": ranking_position,
+        "ranking_status": ranking_status or ("ranked" if ranking_position is not None else "unavailable"),
         "ranking_strength": factors["ranking_strength"]["value"],
         "topical_authority": topical_authority,
     }

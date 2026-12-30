@@ -438,6 +438,61 @@ def test_personal_kd_exposes_topical_authority_and_site_inputs():
     assert empty["topical_authority"]["score"] is None
     assert empty["site_inputs"]["indexed_domain_pages"] == 0
 
+    leftover_links = calculate_personal_kd(
+        "empty.example",
+        "coffee beans",
+        [],
+        [{"source_url": "https://other.example/a", "target_url": "https://other.example/b"}],
+        ranking_position=None,
+    )
+    assert leftover_links["factors"]["backlink_strength"]["status"] == "unavailable"
+    assert leftover_links["topical_authority"]["status"] == "unavailable"
+    assert leftover_links["factors"]["topical_relevance"]["value"] is None
+
+    unranked = calculate_personal_kd(
+        "coffee.example",
+        "coffee beans",
+        pages,
+        links,
+        ranking_position=None,
+        ranking_status="not_in_top_results",
+    )
+    assert unranked["factors"]["ranking_strength"]["status"] == "measured"
+    assert unranked["factors"]["ranking_strength"]["value"] == 0.0
+
+    ordinal = calculate_personal_kd(
+        "intel.example",
+        "core i5 gen 8",
+        [
+            {
+                "hostname": "intel.example",
+                "url": "https://intel.example/i5",
+                "title": "8th Generation Intel Core i5",
+                "headings": {"h1": ["8th Generation Intel Core i5"]},
+                "body_text": "8th generation Intel Core i5 processors.",
+            }
+        ],
+        [],
+        ranking_position=3,
+    )
+    assert ordinal["factors"]["content_relevance"]["value"] > 0
+    assert ordinal["site_inputs"]["matched_keyword_tokens"] == 4
+
+    domain_backlinks = calculate_personal_kd(
+        "coffee.example",
+        "coffee beans",
+        pages,
+        [
+            {
+                "source_url": "https://news.example/review",
+                "target_url": "https://www.coffee.example/other-page",
+            }
+        ],
+        ranking_position=3,
+    )
+    assert domain_backlinks["site_inputs"]["referring_domains"] == 1
+    assert domain_backlinks["factors"]["backlink_strength"]["value"] == 10.0
+
 
 def test_discover_domain_with_seed_keeps_domain_discovery_and_filters(client):
     import asyncio

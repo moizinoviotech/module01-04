@@ -77,7 +77,10 @@ POST /api/module-01/rank-tracker/projects
 GET  /api/module-01/rank-tracker/projects
 GET  /api/module-01/rank-tracker/projects/{id}/keywords
 POST /api/module-01/rank-tracker/projects/{id}/keywords
+POST /api/module-01/rank-tracker/projects/{id}/keywords/bulk
+DELETE /api/module-01/rank-tracker/projects/{id}/keywords/{keyword_id}
 POST /api/module-01/rank-tracker/projects/{id}/competitors
+DELETE /api/module-01/rank-tracker/projects/{id}/competitors/{competitor_id}
 POST /api/module-01/rank-tracker/projects/{id}/check
 POST /api/module-01/rank-tracker/projects/{id}/rankings/import
 GET  /api/module-01/rank-tracker/projects/{id}/reports
@@ -85,7 +88,7 @@ POST /api/module-01/rank-tracker/projects/{id}/alerts
 GET  /api/module-01/rank-tracker/projects/{id}/alerts
 ```
 
-If no ranking source is connected, checks store `position_status=unavailable` with a dated observation. Reports keep top-ten coverage and weighted visibility as separate metrics.
+A live check searches Google once per tracked keyword, then stores the project domain and every competitor domain found in those same top-100 results. If no ranking source is connected, checks store `position_status=unavailable` with a dated observation for the project domain and each competitor. Reports keep top-ten coverage and weighted visibility as separate metrics. Current ranking rows include competitor positions from the same check.
 
 Top-ten coverage = (keywords ranking in positions 1–10 / tracked keywords) × 100.
 
@@ -131,9 +134,10 @@ First-party events, Search Console rows, and Google Analytics imports stay in se
 
 ```http
 POST /api/module-01/personal-kd
+GET /api/module-01/personal-kd/history?domain=<optional>
 ```
 
-Returns general KD and personal KD separately, plus topical, content, title/heading, internal-link, backlink, and ranking factors. Missing signals stay marked unavailable.
+Returns general KD and personal KD separately, plus topical, content, title/heading, internal-link, backlink, and ranking factors. Missing signals stay marked unavailable. The history endpoint lists the caller's saved calculations sorted by personal KD (realistic terms first) with the `personal_delta` between the general estimate and the personal score.
 
 ### Cannibalization
 

@@ -33,6 +33,7 @@ from modules.module_01_keyword_research.keywords_explorer.crawler_integration.da
 from modules.module_01_keyword_research.keywords_explorer.text_utils import (
     normalize_keyword,
     phrase_matches,
+    token_matches_vocabulary,
     tokenize,
 )
 
@@ -66,11 +67,11 @@ def _page_relevance(keyword: str, page: dict[str, Any]) -> float:
         return 70.0
     if needle and phrase_matches(needle, body):
         return 40.0
-    tokens = set(tokenize(needle))
+    tokens = tokenize(needle)
     blob_tokens = page.get("search_blob_tokens")
     if blob_tokens is None:
         blob_tokens = set(tokenize(page.get("search_blob") or page_search_blob(page)))
-    if tokens and tokens <= blob_tokens:
+    if tokens and all(token_matches_vocabulary(token, blob_tokens) for token in tokens):
         return 35.0
     return 0.0
 

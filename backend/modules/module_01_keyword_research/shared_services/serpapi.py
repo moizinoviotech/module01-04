@@ -16,6 +16,8 @@ from modules.module_01_keyword_research.keywords_explorer.text_utils import (
 )
 
 SERPAPI_ENDPOINT = "https://serpapi.com/search.json"
+SERPAPI_LOCATIONS_ENDPOINT = "https://serpapi.com/locations.json"
+_LOCATION_CACHE: dict[str, list[dict[str, Any]]] = {}
 COUNTRY_NAMES = {
     "US": "United States",
     "GB": "United Kingdom",
@@ -85,6 +87,127 @@ def location_for(city: str | None = None, country: str | None = None, location: 
     if city_name:
         return city_name
     return country_name
+
+
+def _country_name(country: str | None) -> str | None:
+    raw = (country or "").strip()
+    if not raw:
+        return COUNTRY_NAMES["US"]
+    return COUNTRY_NAMES.get(raw.upper()) or raw
+
+
+def _location_country_code(country: str | None) -> str:
+    return country_code(country).upper()
+
+
+async def lookup_locations(query: str, limit: int = 8) -> list[dict[str, Any]] | None:
+    text = (query or "").strip()
+    if not text:
+        return []
+    if os.getenv("PYTEST_CURRENT_TEST") and os.getenv("SERP_LOCATION_LOOKUP") != "1":
+        return None
+    cache_key = f"{text.lower()}|{limit}"
+    if cache_key in _LOCATION_CACHE:
+        return list(_LOCATION_CACHE[cache_key])
+    params = {"q": text, "limit": max(1, min(int(limit or 8), 10))}
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.get(SERPAPI_LOCATIONS_ENDPOINT, params=params)
+        payload = response.json()
+    except Exception:
+        return []
+    rows = [row for row in payload if isinstance(row, dict)] if isinstance(payload, list) else []
+    _LOCATION_CACHE[cache_key] = rows
+    return list(rows)
+
+
+def choose_canonical_location(
+    rows: list[dict[str, Any]],
+    *,
+    city: str | None = None,
+    country: str | None = None,
+) -> str | None:
+    if not rows:
+        return None
+    wanted_country = _location_country_code(country)
+    in_country = [
+        row for row in rows
+        if str(row.get("country_code") or "").upper() in {wanted_country, ""}
+    ]
+    pool = in_country or rows
+    city_name = (city or "").strip().lower()
+    if city_name:
+        cities = [row for row in pool if str(row.get("target_type") or "") == "City"]
+        exact = [
+            row for row in cities
+            if str(row.get("name") or "").strip().lower() == city_name
+            or str(row.get("canonical_name") or "").strip().lower().startswith(f"{city_name},")
+        ]
+        if exact:
+            return str(exact[0].get("canonical_name") or exact[0].get("name") or "") or None
+        return None
+    countries = [row for row in pool if str(row.get("target_type") or "") == "Country"]
+    if countries:
+        return str(countries[0].get("canonical_name") or countries[0].get("name") or "") or None
+    return str(pool[0].get("canonical_name") or pool[0].get("name") or "") or None
+
+
+async def resolve_search_location(
+    *,
+    city: str | None = None,
+    country: str | None = None,
+    location: str | None = None,
+) -> dict[str, Any]:
+    requested = location_for(city=city, country=country, location=location)
+    country_name = _country_name(country)
+    city_name = (city or "").strip()
+    if not city_name and requested and "," in requested:
+        city_name, _, maybe_country = requested.partition(",")
+        city_name = city_name.strip()
+        country_name = maybe_country.strip() or country_name
+    if not requested:
+        return {"location": None, "requested": None, "resolved": False, "warning": None}
+
+    queries = [requested]
+    if city_name:
+        queries.append(city_name)
+        if country_name:
+            queries.append(f"{city_name}, {country_name}")
+    elif country_name:
+        queries.append(country_name)
+
+    seen: set[str] = set()
+    for query in queries:
+        key = query.strip().lower()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        rows = await lookup_locations(query)
+        if rows is None:
+            return {"location": requested, "requested": requested, "resolved": False, "warning": None}
+        canonical = choose_canonical_location(rows, city=city_name or None, country=country or country_name)
+        if canonical:
+            return {
+                "location": canonical,
+                "requested": requested,
+                "resolved": True,
+                "warning": None,
+            }
+
+    fallback = None
+    if country_name:
+        country_rows = await lookup_locations(country_name)
+        if country_rows is None:
+            return {"location": requested, "requested": requested, "resolved": False, "warning": None}
+        fallback = choose_canonical_location(country_rows, country=country or country_name) or country_name
+    warning = None
+    if city_name and fallback:
+        warning = (
+            f'City "{city_name}" is not a supported Google location. '
+            f'Rankings were collected for {fallback}. Update the city and recheck for a city-level search.'
+        )
+        return {"location": fallback, "requested": requested, "resolved": False, "warning": warning}
+    return {"location": requested, "requested": requested, "resolved": False, "warning": warning}
 
 
 def _organic_row(item: dict[str, Any], index: int) -> dict[str, Any]:
@@ -243,7 +366,8 @@ async def search_google(
         "num": max(1, min(int(num or 10), 100)),
         "start": max(0, int(start or 0)),
     }
-    resolved_location = location_for(location=location)
+    resolved = await resolve_search_location(location=location)
+    resolved_location = resolved.get("location")
     if resolved_location:
         request_query["location"] = resolved_location
     if device in {"desktop", "mobile", "tablet"}:
@@ -254,6 +378,7 @@ async def search_google(
             "provider": "serpapi",
             "query": query_text,
             "location": request_query.get("location"),
+            "location_warning": resolved.get("warning"),
             "hl": request_query["hl"],
             "gl": request_query["gl"],
             "google_domain": request_query["google_domain"],
@@ -272,4 +397,7 @@ async def search_google(
             "request_preview": f"{SERPAPI_ENDPOINT}?{urlencode({k: v for k, v in request_query.items()})}",
         }
     payload = await fetch_serpapi({**request_query, "api_key": serp_api_key()})
-    return normalize_serp_payload(payload, request_query)
+    normalized = normalize_serp_payload(payload, request_query)
+    if resolved.get("warning"):
+        normalized["location_warning"] = resolved["warning"]
+    return normalized

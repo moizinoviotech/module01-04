@@ -142,6 +142,7 @@
 }
 .kr-table {
   width: 100%;
+  min-width: 720px;
   border-collapse: collapse;
   font-size: 13px;
   line-height: 1.5;
@@ -345,6 +346,28 @@
   align-items: end;
   margin-bottom: 16px;
 }
+.kr-rank-form {
+  grid-template-columns: minmax(180px, 1.1fr) minmax(160px, 1fr) minmax(180px, 1fr) auto;
+}
+.kr-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid #d5dbe6;
+  border-radius: 999px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  background: #fff;
+}
+.kr-chip.on {
+  background: #eef3fb;
+  border-color: #c7d6ef;
+  color: #1e3a8a;
+}
+.kr-error-inline {
+  color: #b42318;
+  font-weight: 700;
+}
 .kr-field {
   display: flex;
   flex-direction: column;
@@ -400,7 +423,8 @@
 }
 @media (max-width: 900px) {
   .kr-simple,
-  .kr-simple.two { grid-template-columns: 1fr; }
+  .kr-simple.two,
+  .kr-rank-form { grid-template-columns: 1fr; }
   .kr-simple .btn.pri { margin-bottom: 0; }
 }
 

@@ -359,7 +359,103 @@ async def _crawl_single_url(fetcher: Any, url: str) -> dict[str, Any]:
         canonical_url=parsed.canonical_url,
         robots_meta=parsed.robots_meta,
     )
-    return {"url": final_url, "ok": True, "page_id": str((page or {}).get("id") or ""), "status_code": status_code, "method": "playwright_render" if render_used else "http"}
+    stored_links = await store_parsed_links(final_url, parsed.links)
+    return {
+        "url": final_url,
+        "ok": True,
+        "page_id": str((page or {}).get("id") or ""),
+        "status_code": status_code,
+        "method": "playwright_render" if render_used else "http",
+        "stored_links": stored_links,
+    }
+
+
+async def store_parsed_links(source_url: str, links: list[Any]) -> int:
+    """Persist outbound links discovered on a crawled page."""
+    store = get_store()
+    stored = 0
+    source = normalize_url(source_url) or source_url
+    for link in links or []:
+        target = normalize_url(getattr(link, "url", None) or (link.get("url") if isinstance(link, dict) else None))
+        if not source or not target:
+            continue
+        await store.upsert_link(
+            source,
+            target,
+            anchor_text=getattr(link, "anchor_text", None) if not isinstance(link, dict) else link.get("anchor_text"),
+            rel=getattr(link, "rel", None) if not isinstance(link, dict) else link.get("rel"),
+            nofollow=bool(getattr(link, "nofollow", False) if not isinstance(link, dict) else link.get("nofollow")),
+            is_internal=bool(getattr(link, "is_internal", False) if not isinstance(link, dict) else link.get("is_internal")),
+        )
+        stored += 1
+    return stored
+
+
+def _prioritize_page_links(links: list[Any], domain: str | None) -> list[Any]:
+    if not domain:
+        return list(links or [])[:80]
+    preferred: list[Any] = []
+    rest: list[Any] = []
+    needle = domain.lower().removeprefix("www.")
+    for link in links or []:
+        target = str(getattr(link, "url", None) or (link.get("url") if isinstance(link, dict) else "") or "")
+        if needle and needle in target.lower():
+            preferred.append(link)
+        else:
+            rest.append(link)
+    return (preferred + rest)[:80]
+
+
+async def harvest_links_from_stored_pages(*, domain: str | None = None) -> dict[str, Any]:
+    """Rebuild link signals from stored HTML. When a domain is given, only related pages are parsed."""
+    store = get_store()
+    pages, urls, existing_links = await asyncio.gather(store.list_pages(), store.list_urls(), store.list_links())
+    urls_by_id = {str(row.get("id")): row for row in urls}
+    sources_with_links = {
+        normalize_url(str(link.get("source_url") or "")) or str(link.get("source_url") or "")
+        for link in existing_links
+    }
+    domain_needle = (domain or "").lower().removeprefix("www.")
+    harvested_pages = 0
+    stored_links = 0
+    skipped_pages = 0
+    for page in pages:
+        html = page.get("html") or ""
+        url_row = urls_by_id.get(str(page.get("url_id") or ""))
+        source = (
+            page.get("final_url")
+            or page.get("canonical_url")
+            or (url_row or {}).get("normalized_url")
+            or ""
+        )
+        source_key = normalize_url(source) or source
+        if not html or not source_key:
+            continue
+        source_host = hostname_of(source_key) or ""
+        on_domain = bool(domain_needle) and (
+            source_host == domain_needle or source_host.endswith(f".{domain_needle}") or source_host == f"www.{domain_needle}"
+        )
+        mentions_domain = bool(domain_needle) and domain_needle in html.lower()
+        if domain and not on_domain and not mentions_domain:
+            skipped_pages += 1
+            continue
+        if on_domain and source_key in sources_with_links:
+            skipped_pages += 1
+            continue
+        if not domain and source_key in sources_with_links:
+            skipped_pages += 1
+            continue
+        parsed = parse_html(html, source_key)
+        stored_links += await store_parsed_links(source_key, _prioritize_page_links(parsed.links, domain))
+        harvested_pages += 1
+        sources_with_links.add(source_key)
+    reset_crawler_adapter()
+    return {
+        "harvested_pages": harvested_pages,
+        "stored_links": stored_links,
+        "skipped_pages": skipped_pages,
+        "message": f"Stored {stored_links} link(s) from {harvested_pages} indexed page(s).",
+    }
 
 
 async def crawl_seed_urls(urls: list[str], *, wait_seconds: float = CRAWL_WAIT_SECONDS) -> dict[str, Any]:

@@ -126,6 +126,76 @@ async def test_personal_kd_uses_domain_signals():
 
 
 @pytest.mark.asyncio
+async def test_harvest_stored_html_links_for_personal_kd():
+    from modules.module_01_keyword_research.keywords_explorer.crawler_integration.keyword_fetch import (
+        harvest_links_from_stored_pages,
+    )
+    from modules.module_01_keyword_research.personal_keyword_difficulty.analysis import calculate_personal_kd
+    from modules.module_01_keyword_research.shared_services.crawler_adapter import get_crawler_adapter
+
+    await seed_page(
+        "https://coffee.example/beans",
+        "coffee.example",
+        "Coffee beans",
+        '<html><body><h1>Coffee beans</h1><a href="https://coffee.example/best-beans">Best beans</a></body></html>',
+        {"h1": ["Coffee beans"]},
+    )
+    await seed_page(
+        "https://news.example/coffee",
+        "news.example",
+        "Coffee news",
+        '<html><body><a href="https://www.coffee.example/beans">Coffee beans</a></body></html>',
+        {"h1": ["Coffee news"]},
+    )
+    harvested = await harvest_links_from_stored_pages()
+    assert harvested["stored_links"] >= 2
+    adapter = get_crawler_adapter()
+    pages = await adapter.load_pages()
+    links = await adapter.list_links()
+    result = calculate_personal_kd("coffee.example", "coffee beans", pages, links, ranking_position=3)
+    assert result["site_inputs"]["internal_links"] >= 1
+    assert result["site_inputs"]["referring_domains"] == 1
+    assert result["factors"]["internal_linking"]["status"] == "measured"
+    assert result["factors"]["backlink_strength"]["value"] == 10.0
+
+
+def test_personal_kd_uses_www_rank_tracker_position(client):
+    headers = auth_header(client, "pkd-rank@example.com")
+    project = client.post(
+        "/api/module-01/rank-tracker/projects",
+        json={"domain": "www.coffee.example", "name": "Coffee", "device": "desktop", "country": "US"},
+        headers=headers,
+    )
+    assert project.status_code == 200
+    project_id = project.json()["id"]
+    added = client.post(
+        f"/api/module-01/rank-tracker/projects/{project_id}/keywords",
+        json={"keyword": "coffee beans"},
+        headers=headers,
+    )
+    assert added.status_code == 200
+    imported = client.post(
+        f"/api/module-01/rank-tracker/projects/{project_id}/rankings/import",
+        json={
+            "source": "authorized_import",
+            "rows": [{"keyword": "coffee beans", "position": 3, "ranking_url": "https://www.coffee.example/beans"}],
+        },
+        headers=headers,
+    )
+    assert imported.status_code == 200
+    pkd = client.post(
+        "/api/module-01/personal-kd",
+        json={"domain": "coffee.example", "keyword": "coffee beans"},
+        headers=headers,
+    )
+    assert pkd.status_code == 200
+    payload = pkd.json()
+    assert payload["site_inputs"]["latest_rank_position"] == 3
+    assert payload["factors"]["ranking_strength"]["status"] == "measured"
+    assert payload["factors"]["ranking_strength"]["value"] == 92.0
+
+
+@pytest.mark.asyncio
 async def test_cannibalization_requires_overlap_not_just_shared_keyword():
     await seed_competing_pages()
     from modules.module_01_keyword_research.shared_services.crawler_adapter import get_crawler_adapter
@@ -237,6 +307,92 @@ def test_rank_tracker_empty_project_then_unavailable_keyword_row(client):
     assert reports["ranking_distribution_report"]["unranked_or_unavailable"] == 1
     assert reports["ranking_history_report"]
     assert reports["top_ten_coverage"]["top_ten_coverage"] == 0.0
+
+
+def test_rank_tracker_can_update_saved_city(client):
+    headers = auth_header(client)
+    project_id = client.post(
+        "/api/module-01/rank-tracker/projects",
+        json={"domain": "mi.example", "country": "US", "city": "maimi", "device": "desktop"},
+        headers=headers,
+    ).json()["id"]
+    updated = client.patch(
+        f"/api/module-01/rank-tracker/projects/{project_id}",
+        json={"city": "Miami", "country": "US"},
+        headers=headers,
+    )
+    assert updated.status_code == 200
+    assert updated.json()["city"] == "Miami"
+
+
+def test_rank_tracker_bulk_keywords_and_delete(client):
+    headers = auth_header(client)
+    project_id = client.post(
+        "/api/module-01/rank-tracker/projects",
+        json={"domain": "coffee.example", "device": "desktop", "country": "US"},
+        headers=headers,
+    ).json()["id"]
+    added = client.post(
+        f"/api/module-01/rank-tracker/projects/{project_id}/keywords/bulk",
+        json={"keywords": ["coffee beans", "tea leaves"], "tags": ["core"], "group_name": "drinks"},
+        headers=headers,
+    )
+    assert added.status_code == 200
+    assert added.json()["count"] == 2
+    competitor = client.post(
+        f"/api/module-01/rank-tracker/projects/{project_id}/competitors",
+        json={"domain": "tea.example"},
+        headers=headers,
+    )
+    assert competitor.status_code == 200
+    same = client.post(
+        f"/api/module-01/rank-tracker/projects/{project_id}/competitors",
+        json={"domain": "coffee.example"},
+        headers=headers,
+    )
+    assert same.status_code == 400
+    listed = client.get(f"/api/module-01/rank-tracker/projects/{project_id}/keywords", headers=headers).json()
+    keyword_id = next(item["id"] for item in listed["items"] if item["keyword"] == "tea leaves")
+    deleted = client.delete(
+        f"/api/module-01/rank-tracker/projects/{project_id}/keywords/{keyword_id}",
+        headers=headers,
+    )
+    assert deleted.status_code == 200
+    remaining = client.get(f"/api/module-01/rank-tracker/projects/{project_id}/keywords", headers=headers).json()
+    assert [item["keyword"] for item in remaining["items"]] == ["coffee beans"]
+    removed = client.delete(
+        f"/api/module-01/rank-tracker/projects/{project_id}/competitors/{competitor.json()['id']}",
+        headers=headers,
+    )
+    assert removed.status_code == 200
+    after = client.get(f"/api/module-01/rank-tracker/projects/{project_id}/keywords", headers=headers).json()
+    assert after["competitors"] == []
+
+
+def test_rank_tracker_can_delete_saved_website(client):
+    headers = auth_header(client)
+    project_id = client.post(
+        "/api/module-01/rank-tracker/projects",
+        json={"domain": "coffee.example", "device": "desktop", "country": "US"},
+        headers=headers,
+    ).json()["id"]
+    client.post(
+        f"/api/module-01/rank-tracker/projects/{project_id}/keywords",
+        json={"keyword": "coffee beans"},
+        headers=headers,
+    )
+    client.post(
+        f"/api/module-01/rank-tracker/projects/{project_id}/competitors",
+        json={"domain": "tea.example"},
+        headers=headers,
+    )
+    deleted = client.delete(f"/api/module-01/rank-tracker/projects/{project_id}", headers=headers)
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted"] is True
+    remaining = client.get("/api/module-01/rank-tracker/projects", headers=headers).json()
+    assert all(item["id"] != project_id for item in remaining["items"])
+    missing = client.get(f"/api/module-01/rank-tracker/projects/{project_id}/keywords", headers=headers)
+    assert missing.status_code == 404
 
 
 def test_alert_threshold_crossing_notifies_once(client):

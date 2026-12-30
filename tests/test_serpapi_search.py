@@ -4,8 +4,10 @@ from __future__ import annotations
 import pytest
 
 from modules.module_01_keyword_research.shared_services.serpapi import (
+    choose_canonical_location,
     find_domain_ranking,
     normalize_serp_payload,
+    resolve_search_location,
     search_google,
 )
 
@@ -127,8 +129,10 @@ def test_rank_tracker_uses_serpapi_positions(client, monkeypatch):
         assert "api_key" in params
         return {
             "organic_results": [
-                {"position": 3, "title": "Coffee", "link": "https://coffee.example/beans", "snippet": "Beans"}
-            ]
+                {"position": 3, "title": "Coffee", "link": "https://coffee.example/beans", "snippet": "Beans"},
+                {"position": 5, "title": "Tea", "link": "https://tea.example/leaves", "snippet": "Leaves"},
+            ],
+            "answer_box": {"title": "Coffee beans"},
         }
 
     monkeypatch.setattr(
@@ -146,12 +150,61 @@ def test_rank_tracker_uses_serpapi_positions(client, monkeypatch):
         json={"keyword": "coffee beans"},
         headers=headers,
     )
+    competitor = client.post(
+        f"/api/module-01/rank-tracker/projects/{project_id}/competitors",
+        json={"domain": "tea.example"},
+        headers=headers,
+    )
+    assert competitor.status_code == 200
     checked = client.post(f"/api/module-01/rank-tracker/projects/{project_id}/check", headers=headers)
     assert checked.status_code == 200
-    assert checked.json()["status"] == "ok"
+    payload = checked.json()
+    assert payload["status"] == "ok"
+    assert payload["checked"] == 1
+    assert {row["domain"] for row in payload["results"]} == {"coffee.example", "tea.example"}
     reports = client.get(f"/api/module-01/rank-tracker/projects/{project_id}/reports", headers=headers).json()
     row = reports["current_ranking_report"][0]
     assert row["keyword"] == "coffee beans"
     assert row["position"] == 3
     assert row["position_status"] == "ranked"
     assert row["ranking_url"] == "https://coffee.example/beans"
+    assert row["competitors"][0]["domain"] == "tea.example"
+    assert row["competitors"][0]["position"] == 5
+    assert row["competitors"][0]["ranking_url"] == "https://tea.example/leaves"
+    assert "featured_snippet" in (row["serp_features"] or [])
+    assert len(reports["competitor_comparison_report"]) == 2
+
+
+def test_choose_canonical_location_prefers_city_in_country():
+    rows = [
+        {"name": "Miami", "canonical_name": "Miami,Florida,United States", "country_code": "US", "target_type": "City"},
+        {"name": "Miami", "canonical_name": "Miami,Manitoba,Canada", "country_code": "CA", "target_type": "City"},
+    ]
+    assert choose_canonical_location(rows, city="Miami", country="US") == "Miami,Florida,United States"
+
+
+@pytest.mark.asyncio
+async def test_unsupported_city_falls_back_to_country(monkeypatch):
+    monkeypatch.setenv("SERP_LOCATION_LOOKUP", "1")
+
+    async def fake_lookup(query, limit=8):
+        text = (query or "").lower()
+        if "maimi" in text:
+            return []
+        if "united states" in text:
+            return [{"name": "United States", "canonical_name": "United States", "country_code": "US", "target_type": "Country"}]
+        if "miami" in text:
+            return [{"name": "Miami", "canonical_name": "Miami,Florida,United States", "country_code": "US", "target_type": "City"}]
+        return []
+
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.serpapi.lookup_locations",
+        fake_lookup,
+    )
+    miami = await resolve_search_location(city="Miami", country="US")
+    assert miami["location"] == "Miami,Florida,United States"
+    assert miami["warning"] is None
+    fallback = await resolve_search_location(city="maimi", country="US")
+    assert fallback["location"] == "United States"
+    assert "maimi" in (fallback["warning"] or "")
+    assert fallback["resolved"] is False

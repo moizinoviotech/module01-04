@@ -35,6 +35,7 @@ from modules.module_01_keyword_research.shared_services.serpapi import (
     SerpApiError,
     find_domain_ranking,
     location_for,
+    resolve_search_location,
     search_google,
 )
 from modules.module_01_keyword_research.keywords_explorer.metric_filters import matches_metric_filters
@@ -44,10 +45,18 @@ from modules.module_01_keyword_research.keywords_explorer.service import (
     _public_keyword,
     get_keywords_explorer_service,
 )
+from modules.module_01_keyword_research.keywords_explorer.crawler_integration.keyword_fetch import (
+    auto_crawl_enabled,
+    crawl_seed_urls,
+    find_keyword_urls,
+    harvest_links_from_stored_pages,
+)
+from modules.module_01_keyword_research.keywords_explorer.keyword_difficulty import calculate_difficulty
 from modules.module_01_keyword_research.keywords_explorer.text_utils import (
     content_tokens,
     distinctive_seed_tokens,
     distinctive_token_overlap,
+    domain_matches,
     expand_seed_tokens,
     normalize_domain,
     normalize_keyword,
@@ -56,7 +65,10 @@ from modules.module_01_keyword_research.keywords_explorer.text_utils import (
     seed_token_overlap,
     seed_tokens_match,
     tokenize,
+    url_hostname,
+    url_matches_domain,
 )
+from shared.crawler.url_normalizer import normalize_url
 
 
 class Module01Error(ValueError):
@@ -463,6 +475,31 @@ class KeywordResearchService:
             device=device,
         )
 
+    async def update_rank_project(self, project_id: str, user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        project = await self.require_project(project_id, user_id)
+        device = payload.get("device") or project.get("device") or "desktop"
+        if device not in {"desktop", "mobile"}:
+            raise Module01Error("device must be desktop or mobile")
+        updated = await self.repo.update_rank_project(
+            project_id,
+            name=payload.get("name") or project.get("name"),
+            country=payload.get("country") or project.get("country") or "US",
+            city=payload.get("city") if "city" in payload else project.get("city"),
+            language=payload.get("language") or project.get("language") or "en",
+            search_engine=payload.get("search_engine") or project.get("search_engine") or "google",
+            device=device,
+        )
+        if not updated:
+            raise Module01Error("Project not found")
+        return updated
+
+    async def delete_rank_project(self, project_id: str, user_id: str) -> dict[str, Any]:
+        await self.require_project(project_id, user_id)
+        deleted = await self.repo.delete_rank_project(project_id)
+        if not deleted:
+            raise Module01Error("Project not found")
+        return {"deleted": True, "id": project_id}
+
     async def require_project(self, project_id: str, user_id: str) -> dict[str, Any]:
         project = await self.repo.get_rank_project(project_id)
         if not project:
@@ -493,11 +530,48 @@ class KeywordResearchService:
         )
 
     async def add_competitor(self, project_id: str, user_id: str, domain: str) -> dict[str, Any]:
-        await self.require_project(project_id, user_id)
+        project = await self.require_project(project_id, user_id)
         normalized = normalize_domain(domain)
         if not normalized:
             raise Module01Error("Invalid competitor domain")
+        if normalized == project["domain"]:
+            raise Module01Error("Competitor domain must be different from the tracked website")
         return await self.repo.add_competitor(project_id, normalized)
+
+    async def add_tracked_keywords(self, project_id: str, user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        items = payload.get("keywords") or payload.get("items") or []
+        if isinstance(items, str):
+            items = [line.strip() for line in items.splitlines() if line.strip()]
+        if not isinstance(items, list) or not items:
+            raise Module01Error("Provide at least one keyword")
+        stored = []
+        for item in items:
+            if isinstance(item, str):
+                row = {"keyword": item, "tags": payload.get("tags") or [], "group_name": payload.get("group_name")}
+            elif isinstance(item, dict):
+                row = {
+                    "keyword": item.get("keyword"),
+                    "tags": item.get("tags") if item.get("tags") is not None else payload.get("tags") or [],
+                    "group_name": item.get("group_name") if item.get("group_name") is not None else payload.get("group_name"),
+                }
+            else:
+                raise Module01Error("Each keyword must be text or an object with a keyword field")
+            stored.append(await self.add_tracked_keyword(project_id, user_id, row))
+        return {"items": stored, "count": len(stored)}
+
+    async def delete_tracked_keyword(self, project_id: str, user_id: str, keyword_id: str) -> dict[str, Any]:
+        await self.require_project(project_id, user_id)
+        deleted = await self.repo.delete_tracked_keyword(project_id, keyword_id)
+        if not deleted:
+            raise Module01Error("Tracked keyword not found")
+        return {"deleted": True, "id": keyword_id}
+
+    async def delete_competitor(self, project_id: str, user_id: str, competitor_id: str) -> dict[str, Any]:
+        await self.require_project(project_id, user_id)
+        deleted = await self.repo.delete_competitor(project_id, competitor_id)
+        if not deleted:
+            raise Module01Error("Competitor not found")
+        return {"deleted": True, "id": competitor_id}
 
     async def check_rankings(self, project_id: str, user_id: str) -> dict[str, Any]:
         project = await self.require_project(project_id, user_id)
@@ -509,6 +583,40 @@ class KeywordResearchService:
                 "checked": 0,
                 "results": [],
             }
+        competitors = await self.repo.list_competitors(project_id)
+        tracked_domains = []
+        for domain in [project["domain"], *[item["domain"] for item in competitors]]:
+            if domain and domain not in tracked_domains:
+                tracked_domains.append(domain)
+
+        async def store_domain_rank(
+            *,
+            keyword: dict[str, Any],
+            domain: str,
+            match: dict[str, Any] | None,
+            payload: dict[str, Any] | None,
+            source: str,
+            missing_status: str,
+        ) -> dict[str, Any]:
+            return await self.repo.add_ranking(
+                project_id=project_id,
+                tracked_keyword_id=keyword["id"],
+                domain=domain,
+                ranking_url=(match or {}).get("url"),
+                position=(match or {}).get("position"),
+                position_status="ranked" if match else missing_status,
+                serp_features=(payload or {}).get("features") or [],
+                featured_snippet=(payload or {}).get("featured_snippet"),
+                local_pack=(payload or {}).get("local_pack"),
+                country=project.get("country"),
+                city=project.get("city"),
+                language=project.get("language"),
+                device=project.get("device"),
+                search_engine=project.get("search_engine"),
+                source=source,
+            )
+
+        location_info = await resolve_search_location(city=project.get("city"), country=project.get("country"))
         if ranking_source_available():
             stored = []
             for keyword in keywords:
@@ -517,7 +625,7 @@ class KeywordResearchService:
                         keyword["keyword"],
                         hl=project.get("language") or "en",
                         gl=project.get("country") or "US",
-                        location=location_for(city=project.get("city"), country=project.get("country")),
+                        location=location_info.get("location") or location_for(city=project.get("city"), country=project.get("country")),
                         device=project.get("device"),
                         num=100,
                     )
@@ -525,59 +633,49 @@ class KeywordResearchService:
                     raise Module01Error(str(exc)) from exc
                 if payload.get("status") != "available":
                     raise Module01Error(payload.get("message") or "SERP lookup failed")
-                match = find_domain_ranking(payload.get("organic_results") or [], project["domain"])
-                stored.append(
-                    await self.repo.add_ranking(
-                        project_id=project_id,
-                        tracked_keyword_id=keyword["id"],
-                        domain=project["domain"],
-                        ranking_url=(match or {}).get("url"),
-                        position=(match or {}).get("position"),
-                        position_status="ranked" if match else "not_in_top_results",
-                        serp_features=payload.get("features") or [],
-                        featured_snippet=payload.get("featured_snippet"),
-                        local_pack=payload.get("local_pack"),
-                        country=project.get("country"),
-                        city=project.get("city"),
-                        language=project.get("language"),
-                        device=project.get("device"),
-                        search_engine=project.get("search_engine"),
-                        source="serpapi",
+                organic = payload.get("organic_results") or []
+                for domain in tracked_domains:
+                    stored.append(
+                        await store_domain_rank(
+                            keyword=keyword,
+                            domain=domain,
+                            match=find_domain_ranking(organic, domain),
+                            payload=payload,
+                            source="serpapi",
+                            missing_status="not_in_top_results",
+                        )
                     )
-                )
             await self.evaluate_alerts(project_id)
+            message = "Live Google positions were collected from SerpAPI for the tracked site and competitors."
+            if location_info.get("warning"):
+                message = f"{message} {location_info['warning']}"
             return {
                 "status": "ok",
-                "message": "Live Google positions were collected from SerpAPI.",
-                "checked": len(stored),
+                "message": message,
+                "checked": len(keywords),
                 "results": stored,
                 "source": "serpapi",
+                "competitors_checked": [item["domain"] for item in competitors],
+                "location": location_info.get("location"),
+                "location_warning": location_info.get("warning"),
             }
         stored = []
         for keyword in keywords:
-            stored.append(
-                await self.repo.add_ranking(
-                    project_id=project_id,
-                    tracked_keyword_id=keyword["id"],
-                    domain=project["domain"],
-                    ranking_url=None,
-                    position=None,
-                    position_status="unavailable",
-                    serp_features=[],
-                    featured_snippet=None,
-                    local_pack=None,
-                    country=project.get("country"),
-                    city=project.get("city"),
-                    language=project.get("language"),
-                    device=project.get("device"),
-                    search_engine=project.get("search_engine"),
-                    source="ranking_source_unavailable",
+            for domain in tracked_domains:
+                stored.append(
+                    await store_domain_rank(
+                        keyword=keyword,
+                        domain=domain,
+                        match=None,
+                        payload=None,
+                        source="ranking_source_unavailable",
+                        missing_status="unavailable",
+                    )
                 )
-            )
         return {
             "status": "unavailable",
             "message": "No authorized ranking source is connected. Positions were stored as unavailable.",
-            "checked": len(stored),
+            "checked": len(keywords),
             "results": stored,
         }
 
@@ -635,14 +733,31 @@ class KeywordResearchService:
             self.repo.list_competitors(project_id),
         )
         latest = _latest_positions(rankings, project["domain"])
+        latest_by_competitor = {
+            item["domain"]: _latest_positions(rankings, item["domain"])
+            for item in competitors
+        }
         positions = []
         current = []
         for keyword in keywords:
             row = latest.get(str(keyword["id"]))
             position = _ranking_position(row)
             positions.append(position)
+            competitor_rows = []
+            for competitor in competitors:
+                competitor_row = latest_by_competitor.get(competitor["domain"], {}).get(str(keyword["id"]))
+                competitor_rows.append(
+                    {
+                        "domain": competitor["domain"],
+                        "position": _ranking_position(competitor_row),
+                        "position_status": (competitor_row or {}).get("position_status") or "pending",
+                        "ranking_url": (competitor_row or {}).get("ranking_url"),
+                        "checked_at": (competitor_row or {}).get("checked_at"),
+                    }
+                )
             current.append(
                 {
+                    "id": keyword["id"],
                     "keyword": keyword["keyword"],
                     "tags": keyword.get("tags") or [],
                     "group_name": keyword.get("group_name"),
@@ -653,6 +768,7 @@ class KeywordResearchService:
                     "featured_snippet": (row or {}).get("featured_snippet"),
                     "local_pack": (row or {}).get("local_pack"),
                     "checked_at": (row or {}).get("checked_at"),
+                    "competitors": competitor_rows,
                 }
             )
         history = rankings
@@ -682,6 +798,12 @@ class KeywordResearchService:
                         "change_status": "available" if delta is not None else "unavailable",
                     }
                 )
+        change_by_keyword = {row["keyword"]: row for row in changes}
+        for item in current:
+            change = change_by_keyword.get(item["keyword"]) or {}
+            item["previous_position"] = change.get("previous_position")
+            item["change"] = change.get("change")
+            item["change_status"] = change.get("change_status") or "unavailable"
         competitor_report = []
         domains = [project["domain"], *[item["domain"] for item in competitors]]
         domain_positions: dict[str, list[int | None]] = {}
@@ -717,6 +839,7 @@ class KeywordResearchService:
                 else None
             ),
             "current_ranking_report": current,
+            "competitors": competitors,
             "position_changes_report": changes,
             "ranking_history_report": history,
             "competitor_comparison_report": competitor_report,
@@ -894,18 +1017,36 @@ class KeywordResearchService:
         normalized_keyword = normalize_keyword(keyword)
         if not normalized_domain or not normalized_keyword:
             raise Module01Error("Domain and keyword are required")
+        ranking = await self.latest_rank_observation(user_id, normalized_domain, normalized_keyword)
+        crawl = await self._ensure_personal_kd_pages(
+            normalized_domain,
+            normalized_keyword,
+            ranking_url=(ranking or {}).get("ranking_url"),
+        )
+        harvest = await harvest_links_from_stored_pages(domain=normalized_domain)
+        recrawl = await self._ensure_personal_kd_links(
+            normalized_domain,
+            ranking_url=(ranking or {}).get("ranking_url"),
+        )
+        if recrawl:
+            harvest = await harvest_links_from_stored_pages(domain=normalized_domain)
+            crawl = recrawl if not crawl or not crawl.get("started") else {**crawl, "link_recrawl": recrawl}
+        inbound_crawl = await self._ensure_personal_kd_inbound_links(normalized_domain, normalized_keyword)
+        if inbound_crawl:
+            harvest = await harvest_links_from_stored_pages(domain=normalized_domain)
+            crawl = inbound_crawl if not crawl or not crawl.get("started") else {**crawl, "inbound_crawl": inbound_crawl}
         adapter = get_crawler_adapter()
-        pages, links, ranking_position = await asyncio.gather(
+        pages, links = await asyncio.gather(
             adapter.load_pages(),
             adapter.list_links(),
-            self.latest_rank_position(user_id, normalized_domain, normalized_keyword),
         )
         result = calculate_personal_kd(
             normalized_domain,
             normalized_keyword,
             pages,
             links,
-            ranking_position=ranking_position,
+            ranking_position=(ranking or {}).get("position"),
+            ranking_status=(ranking or {}).get("position_status"),
         )
         saved = await self.repo.save_personal_kd(
             user_id=user_id,
@@ -919,7 +1060,47 @@ class KeywordResearchService:
             recommendation=result["recommendation"],
             method=result["method"],
         )
-        return {**result, "id": saved.get("id"), "calculated_at": saved.get("calculated_at")}
+        return {
+            **result,
+            "id": saved.get("id"),
+            "calculated_at": saved.get("calculated_at"),
+            "crawl": crawl,
+            "link_harvest": harvest,
+        }
+
+    async def personal_kd_history(self, user_id: str | None, domain: str | None = None) -> dict[str, Any]:
+        await self.ensure_ready()
+        normalized_domain = normalize_domain(domain) if domain else None
+        records = await self.repo.list_personal_kd(user_id, normalized_domain)
+        items = []
+        for record in records:
+            general = float(record["general_kd"]) if record.get("general_kd") is not None else None
+            personal = float(record["personal_kd"]) if record.get("personal_kd") is not None else None
+            delta = None
+            if general is not None and personal is not None:
+                delta = round(general - personal, 2)
+            factors = record.get("factors") or {}
+            def _factor_value(name: str) -> float | None:
+                value = (factors.get(name) or {}).get("value")
+                return float(value) if value is not None else None
+
+            items.append(
+                {
+                    "id": record.get("id"),
+                    "domain": record.get("domain"),
+                    "keyword": record.get("keyword"),
+                    "general_kd": general,
+                    "personal_kd": personal,
+                    "personal_delta": delta,
+                    "topical_relevance": _factor_value("topical_relevance"),
+                    "ranking_strength": _factor_value("ranking_strength"),
+                    "missing_signals": record.get("missing_signals") or [],
+                    "recommendation": record.get("recommendation"),
+                    "calculated_at": record.get("calculated_at"),
+                }
+            )
+        items.sort(key=lambda item: (item["personal_kd"] is None, item["personal_kd"] or 0.0))
+        return {"items": items, "count": len(items), "domain": normalized_domain}
 
     async def run_cannibalization(self, user_id: str | None, domain: str) -> dict[str, Any]:
         await self.ensure_ready()
@@ -1457,11 +1638,12 @@ class KeywordResearchService:
             ],
         }
 
-    async def latest_rank_position(self, user_id: str | None, domain: str, keyword: str) -> int | None:
+    async def latest_rank_observation(self, user_id: str | None, domain: str, keyword: str) -> dict[str, Any] | None:
         if not user_id:
             return None
         for project in await self.repo.list_rank_projects(user_id):
-            if project.get("domain") != domain:
+            project_domain = str(project.get("domain") or "")
+            if not domain_matches(project_domain, domain) and not domain_matches(domain, project_domain):
                 continue
             tracked = {
                 item["normalized_keyword"]: item
@@ -1470,11 +1652,168 @@ class KeywordResearchService:
             match = tracked.get(keyword)
             if not match:
                 continue
-            latest = _latest_positions(await self.repo.list_rankings(project["id"]), domain)
+            latest = _latest_positions(await self.repo.list_rankings(project["id"]), project_domain)
             row = latest.get(str(match["id"]))
-            if row and row.get("position") is not None and row.get("position_status") != "unavailable":
-                return int(row["position"])
+            if not row or row.get("source") == "ranking_source_unavailable" or row.get("position_status") == "unavailable":
+                continue
+            position = None
+            if row.get("position") is not None:
+                position = int(row["position"])
+            return {
+                "position": position,
+                "position_status": row.get("position_status") or ("ranked" if position is not None else "not_in_top_results"),
+                "ranking_url": row.get("ranking_url"),
+                "project_domain": project_domain,
+            }
         return None
+
+    async def latest_rank_position(self, user_id: str | None, domain: str, keyword: str) -> int | None:
+        observation = await self.latest_rank_observation(user_id, domain, keyword)
+        if not observation or observation.get("position") is None:
+            return None
+        return int(observation["position"])
+
+    async def _ensure_personal_kd_pages(
+        self,
+        domain: str,
+        keyword: str,
+        *,
+        ranking_url: str | None = None,
+    ) -> dict[str, Any] | None:
+        if not auto_crawl_enabled():
+            return None
+        adapter = get_crawler_adapter()
+        pages = await adapter.load_pages()
+        domain_pages = [
+            page
+            for page in pages
+            if domain_matches(page.get("hostname"), domain) or url_matches_domain(page.get("url"), domain)
+        ]
+        general = calculate_difficulty(keyword, pages, await adapter.list_links())
+        needs_domain_pages = not domain_pages
+        needs_query_pages = general.get("difficulty") is None
+        if not needs_domain_pages and not needs_query_pages:
+            return {
+                "started": False,
+                "message": "Indexed pages already cover this domain and query.",
+                "indexed_urls": [],
+            }
+        urls: list[str] = []
+        if needs_domain_pages:
+            urls.append(f"https://{domain}")
+            if ranking_url:
+                urls.append(str(ranking_url))
+        if needs_query_pages:
+            serp_urls = await self._personal_kd_query_urls(keyword)
+            urls.extend(serp_urls)
+            if ranking_url:
+                urls.append(str(ranking_url))
+            if f"https://{domain}" not in urls:
+                urls.append(f"https://{domain}")
+        unique_urls: list[str] = []
+        for url in urls:
+            if url and url not in unique_urls:
+                unique_urls.append(url)
+        if not unique_urls:
+            return {
+                "started": False,
+                "message": "No crawlable URLs were found for this domain and query.",
+                "indexed_urls": [],
+            }
+        result = await crawl_seed_urls(unique_urls)
+        return result
+
+    async def _ensure_personal_kd_links(
+        self,
+        domain: str,
+        *,
+        ranking_url: str | None = None,
+    ) -> dict[str, Any] | None:
+        if not auto_crawl_enabled():
+            return None
+        adapter = get_crawler_adapter()
+        pages, links = await asyncio.gather(adapter.load_pages(), adapter.list_links())
+        domain_pages = [
+            page
+            for page in pages
+            if domain_matches(page.get("hostname"), domain) or url_matches_domain(page.get("url"), domain)
+        ]
+        if not domain_pages:
+            return None
+        outbound = [
+            link
+            for link in links
+            if url_matches_domain(link.get("source_url"), domain)
+        ]
+        if outbound:
+            return None
+        pages_with_html = [page for page in domain_pages if page.get("html")]
+        if pages_with_html:
+            return None
+        urls = [str(page.get("url") or "") for page in domain_pages if page.get("url")]
+        if ranking_url:
+            urls.append(str(ranking_url))
+        unique_urls: list[str] = []
+        for url in urls:
+            if url and url not in unique_urls:
+                unique_urls.append(url)
+        if not unique_urls:
+            return None
+        return await crawl_seed_urls(unique_urls[:5], wait_seconds=45.0)
+
+    async def _ensure_personal_kd_inbound_links(self, domain: str, keyword: str) -> dict[str, Any] | None:
+        if not auto_crawl_enabled():
+            return None
+        adapter = get_crawler_adapter()
+        links = await adapter.list_links()
+        inbound = [
+            link
+            for link in links
+            if url_matches_domain(link.get("target_url"), domain)
+            and not url_matches_domain(link.get("source_url"), domain)
+        ]
+        if inbound:
+            return None
+        urls = await self._personal_kd_query_urls(keyword)
+        if not urls:
+            return None
+        pages = await adapter.load_pages()
+        indexed_urls = {normalize_url(str(page.get("url") or "")) or str(page.get("url") or "") for page in pages}
+        indexed_hosts = {url_hostname(page.get("url")) for page in pages if page.get("url")}
+        missing = []
+        already_indexed = 0
+        for url in urls[:5]:
+            normalized = normalize_url(url) or url
+            host = url_hostname(normalized)
+            if normalized in indexed_urls or (host and host in indexed_hosts):
+                already_indexed += 1
+                continue
+            missing.append(normalized)
+        if already_indexed >= 2 or not missing:
+            return None
+        return await crawl_seed_urls(missing, wait_seconds=45.0)
+
+    async def _personal_kd_query_urls(self, keyword: str) -> list[str]:
+        urls: list[str] = []
+        if ranking_source_available():
+            try:
+                payload = await search_google(keyword, num=10)
+            except (SerpApiError, ValueError):
+                payload = {}
+            for row in payload.get("organic_results") or []:
+                url = str((row or {}).get("url") or "").strip()
+                if url:
+                    urls.append(url)
+        if len(urls) < 5:
+            try:
+                urls.extend(await find_keyword_urls(keyword, limit=5))
+            except Exception:
+                pass
+        unique: list[str] = []
+        for url in urls:
+            if url and url not in unique:
+                unique.append(url)
+        return unique[:10]
 
     async def ranking_urls_for_domain(self, user_id: str | None, domain: str) -> dict[str, dict[str, Any]]:
         lookup: dict[str, dict[str, Any]] = {}

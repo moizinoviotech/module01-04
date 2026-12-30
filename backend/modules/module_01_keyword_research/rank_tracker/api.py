@@ -10,8 +10,10 @@ from modules.module_01_keyword_research.rank_tracker.schemas import (
     AlertRequest,
     CompetitorRequest,
     RankProjectRequest,
+    RankProjectUpdateRequest,
     RankingImportRequest,
     TrackKeywordRequest,
+    TrackKeywordsRequest,
 )
 from modules.module_01_keyword_research.shared_services.auth import require_user
 from modules.module_01_keyword_research.shared_services.errors import http_error
@@ -29,10 +31,32 @@ async def create_rank_project(payload: RankProjectRequest, user: dict[str, Any] 
         raise http_error(exc) from exc
 
 
+@router.patch("/projects/{project_id}")
+async def update_rank_project(
+    project_id: str,
+    payload: RankProjectUpdateRequest,
+    user: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    try:
+        return await get_keyword_research_service().update_rank_project(
+            project_id, str(user["id"]), payload.model_dump(exclude_unset=True)
+        )
+    except (Module01Error, ModuleRepositoryError, PermissionError) as exc:
+        raise http_error(exc) from exc
+
+
 @router.get("/projects")
 async def list_rank_projects(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     rows = await get_module_repository().list_rank_projects(str(user["id"]))
     return {"items": rows, "count": len(rows)}
+
+
+@router.delete("/projects/{project_id}")
+async def delete_rank_project(project_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    try:
+        return await get_keyword_research_service().delete_rank_project(project_id, str(user["id"]))
+    except (Module01Error, ModuleRepositoryError, PermissionError) as exc:
+        raise http_error(exc) from exc
 
 
 @router.get("/projects/{project_id}/keywords")
@@ -58,6 +82,30 @@ async def add_tracked_keyword(
         raise http_error(exc) from exc
 
 
+@router.post("/projects/{project_id}/keywords/bulk")
+async def add_tracked_keywords(
+    project_id: str,
+    payload: TrackKeywordsRequest,
+    user: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    try:
+        return await get_keyword_research_service().add_tracked_keywords(project_id, str(user["id"]), payload.model_dump())
+    except (Module01Error, ModuleRepositoryError, PermissionError) as exc:
+        raise http_error(exc) from exc
+
+
+@router.delete("/projects/{project_id}/keywords/{keyword_id}")
+async def delete_tracked_keyword(
+    project_id: str,
+    keyword_id: str,
+    user: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    try:
+        return await get_keyword_research_service().delete_tracked_keyword(project_id, str(user["id"]), keyword_id)
+    except (Module01Error, ModuleRepositoryError, PermissionError) as exc:
+        raise http_error(exc) from exc
+
+
 @router.post("/projects/{project_id}/competitors")
 async def add_competitor(
     project_id: str,
@@ -66,6 +114,18 @@ async def add_competitor(
 ) -> dict[str, Any]:
     try:
         return await get_keyword_research_service().add_competitor(project_id, str(user["id"]), payload.domain)
+    except (Module01Error, ModuleRepositoryError, PermissionError) as exc:
+        raise http_error(exc) from exc
+
+
+@router.delete("/projects/{project_id}/competitors/{competitor_id}")
+async def delete_competitor(
+    project_id: str,
+    competitor_id: str,
+    user: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    try:
+        return await get_keyword_research_service().delete_competitor(project_id, str(user["id"]), competitor_id)
     except (Module01Error, ModuleRepositoryError, PermissionError) as exc:
         raise http_error(exc) from exc
 

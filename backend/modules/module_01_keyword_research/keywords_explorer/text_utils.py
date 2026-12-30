@@ -50,11 +50,12 @@ def tokenize(value: str | None) -> list[str]:
 
 TOKEN_VARIANT_GROUPS = (
     frozenset({"glass", "glasses", "eyeglass", "eyeglasses", "sunglass", "sunglasses"}),
+    frozenset({"gen", "generation", "generations"}),
 )
 
 
 def token_variants(token: str) -> set[str]:
-    """Return a token plus a simple singular/plural variant."""
+    """Return a token plus a simple singular/plural/ordinal variant."""
     value = (token or "").strip().lower()
     if not value:
         return set()
@@ -67,6 +68,10 @@ def token_variants(token: str) -> set[str]:
         variants.add(value[:-1])
     elif not value.endswith("s"):
         variants.add(value + "s")
+    if value.isdigit():
+        variants.update({f"{value}st", f"{value}nd", f"{value}rd", f"{value}th"})
+    elif len(value) > 2 and value[-2:] in {"st", "nd", "rd", "th"} and value[:-2].isdigit():
+        variants.add(value[:-2])
     for group in TOKEN_VARIANT_GROUPS:
         if variants & group:
             variants.update(group)
