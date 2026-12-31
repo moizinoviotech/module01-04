@@ -356,6 +356,8 @@ async def test_cannibalization_overlap_history_and_dismissal(client):
     first = client.post("/api/module-01/cannibalization/run", json={"domain": "coffee.example"}, headers=headers)
     assert first.status_code == 200
     assert first.json()["count"] >= 1
+    assert first.json()["pages_indexed"] >= 2
+    assert first.json()["indexed_urls"]
     case_id = first.json()["cases"][0]["id"]
     second = client.post("/api/module-01/cannibalization/run", json={"domain": "coffee.example"}, headers=headers)
     listed = client.get("/api/module-01/cannibalization", headers=headers).json()

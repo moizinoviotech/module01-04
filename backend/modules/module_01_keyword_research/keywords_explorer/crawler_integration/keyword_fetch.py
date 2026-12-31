@@ -12,7 +12,12 @@ import httpx
 from bs4 import BeautifulSoup
 
 from modules.module_01_keyword_research.keywords_explorer.crawler_integration.adapter import (
+    get_crawler_adapter,
     reset_crawler_adapter,
+)
+from modules.module_01_keyword_research.keywords_explorer.text_utils import (
+    parse_domain_input,
+    url_matches_domain,
 )
 from shared.crawler.fetcher import HttpFetcher
 from shared.crawler.parser import parse_html
@@ -482,19 +487,185 @@ async def crawl_seed_urls(urls: list[str], *, wait_seconds: float = CRAWL_WAIT_S
 
     indexed = await _indexed_seed_urls(seeds)
     reset_crawler_adapter()
-    ok_count = sum(1 for item in results if item.get("ok"))
-    if indexed:
-        message = f"Module 01 crawler indexed {len(indexed)} page(s) from {len(seeds)} URL(s)."
-    elif ok_count:
-        message = "Module 01 crawler fetched pages, but no indexed pages were matched."
-    else:
-        message = "Module 01 crawler could not index any pages from the selected URLs."
+    failed = sum(1 for item in results if not item.get("ok"))
+    host = hostname_of(seeds[0]) or ""
+    message = plain_crawl_message(
+        hostname=host,
+        saved_pages=len(indexed),
+        attempted=len(seeds),
+        failed=failed,
+    )
     return {
         "started": True,
         "seeds": seeds,
         "indexed_urls": indexed,
         "results": results,
         "queued_while_running": queued_while_running,
+        "message": message,
+        "crawler": "module_01_local",
+    }
+
+
+_SKIP_CRAWL_SUFFIXES = (
+    ".pdf",
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".gif",
+    ".webp",
+    ".svg",
+    ".zip",
+    ".css",
+    ".js",
+    ".xml",
+    ".json",
+    ".mp4",
+    ".mp3",
+)
+
+
+def _plural(count: int, singular: str, plural: str | None = None) -> str:
+    word = singular if count == 1 else (plural or f"{singular}s")
+    return f"{count} {word}"
+
+
+def plain_site_name(hostname: str | None) -> str:
+    host = str(hostname or "").strip().lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def plain_crawl_message(
+    *,
+    hostname: str,
+    saved_pages: int,
+    attempted: int,
+    failed: int = 0,
+) -> str:
+    site = plain_site_name(hostname) or "this website"
+    if saved_pages <= 0:
+        tried = f" The crawler tried {_plural(attempted, 'page')}." if attempted else ""
+        failed_note = f" {_plural(failed, 'page')} could not be saved." if failed else ""
+        return (
+            f"Could not save any pages from {site}.{tried}{failed_note} "
+            "This website may be blocking the crawler. Paste 1 to 5 public page URLs from this site and try again."
+        )
+    parts = [
+        f"Saved {_plural(saved_pages, 'page')} from {site}.",
+        f"The crawler tried {_plural(attempted, 'page')}.",
+    ]
+    if failed:
+        parts.append(f"{_plural(failed, 'page')} could not be saved.")
+    if saved_pages < 2:
+        parts.append(
+            "The cannibalization report needs at least 2 saved pages, so it cannot compare this website yet."
+        )
+    else:
+        parts.append("Click Check saved pages to look for competing URLs.")
+    return " ".join(parts)
+
+
+def _path_matches(url: str, path: str) -> bool:
+    if not path:
+        return True
+    page_path = urlparse(url).path or "/"
+    wanted = path.rstrip("/") or path
+    return page_path == wanted or page_path.startswith(f"{wanted}/") or page_path.rstrip("/") == wanted
+
+
+def _crawlable_page_url(url: str) -> bool:
+    path = (urlparse(url).path or "/").lower()
+    return not any(path.endswith(suffix) for suffix in _SKIP_CRAWL_SUFFIXES)
+
+
+async def _discover_domain_follow_urls(
+    domain: str,
+    *,
+    path: str = "",
+    already: set[str] | None = None,
+    limit: int = CRAWL_MAX_URLS,
+) -> list[str]:
+    reset_crawler_adapter()
+    adapter = get_crawler_adapter()
+    indexed = {
+        normalize_url(str(page.get("url") or "")) or str(page.get("url") or "")
+        for page in await adapter.pages_for_domain(domain)
+    }
+    seen = set(already or set()) | {item for item in indexed if item}
+    preferred: list[str] = []
+    fallback: list[str] = []
+    for link in await adapter.list_links():
+        target = normalize_url(str(link.get("target_url") or ""))
+        if not target or target in seen or not _crawlable_page_url(target):
+            continue
+        if not url_matches_domain(target, domain):
+            continue
+        seen.add(target)
+        if _path_matches(target, path):
+            preferred.append(target)
+        else:
+            fallback.append(target)
+        if len(preferred) >= limit:
+            break
+    chosen = preferred[:limit]
+    if len(chosen) < limit:
+        chosen.extend(fallback[: limit - len(chosen)])
+    return chosen
+
+
+async def crawl_domain_pages(
+    domain: str,
+    urls: list[str] | None = None,
+    *,
+    path: str = "",
+    start_url: str | None = None,
+    wait_seconds: float = CRAWL_WAIT_SECONDS,
+) -> dict[str, Any]:
+    """Crawl seed URLs, then follow a bounded set of same-domain links."""
+    parsed = parse_domain_input(domain)
+    hostname = str((parsed or {}).get("hostname") or domain)
+    seeds = [url for url in (urls or []) if url]
+    if not seeds:
+        seeds = [start_url or str((parsed or {}).get("start_url") or f"https://{hostname}")]
+    first = await crawl_seed_urls(seeds, wait_seconds=wait_seconds)
+    indexed = list(first.get("indexed_urls") or [])
+    remaining = max(0, CRAWL_MAX_URLS - len(first.get("seeds") or seeds))
+    follow = await _discover_domain_follow_urls(
+        hostname,
+        path=path or str((parsed or {}).get("path") or ""),
+        already=set(first.get("seeds") or []),
+        limit=remaining,
+    )
+    second: dict[str, Any] = {"started": False, "seeds": [], "indexed_urls": [], "results": []}
+    if follow:
+        second = await crawl_seed_urls(follow, wait_seconds=wait_seconds)
+        indexed.extend(url for url in (second.get("indexed_urls") or []) if url not in indexed)
+    reset_crawler_adapter()
+    pages = await get_crawler_adapter().pages_for_domain(hostname)
+    page_urls = [
+        normalize_url(str(page.get("url") or "")) or str(page.get("url") or "")
+        for page in pages
+        if page.get("url")
+    ]
+    attempted = len(first.get("seeds") or seeds) + len(second.get("seeds") or [])
+    results = list(first.get("results") or []) + list(second.get("results") or [])
+    failed = sum(1 for item in results if not item.get("ok"))
+    saved_pages = len(page_urls)
+    message = plain_crawl_message(
+        hostname=hostname,
+        saved_pages=saved_pages,
+        attempted=attempted,
+        failed=failed,
+    )
+    return {
+        "started": True,
+        "domain": hostname,
+        "seeds": list(first.get("seeds") or []) + list(second.get("seeds") or []),
+        "followed_urls": follow,
+        "indexed_urls": page_urls or indexed,
+        "pages_indexed": saved_pages,
+        "pages_attempted": attempted,
+        "pages_failed": failed,
+        "results": results,
         "message": message,
         "crawler": "module_01_local",
     }

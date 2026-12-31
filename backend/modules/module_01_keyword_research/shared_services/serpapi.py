@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from modules.module_01_keyword_research.keywords_explorer.text_utils import (
     domain_matches,
     normalize_domain,
+    normalize_keyword,
     url_hostname,
 )
 
@@ -59,6 +60,34 @@ def serp_provider() -> str:
 
 def serpapi_configured() -> bool:
     return bool(serp_api_key()) and serp_provider() in {"serpapi", "serp_api", "serp"}
+
+
+def maps_api_key() -> str:
+    key = serp_api_key()
+    if key:
+        return key
+    key = (os.getenv("MAPS_RANK_API_KEY") or "").strip()
+    if key:
+        return key
+    _load_serp_env()
+    return (os.getenv("MAPS_RANK_API_KEY") or "").strip() or serp_api_key()
+
+
+def maps_provider() -> str:
+    provider = (os.getenv("MAPS_RANK_PROVIDER") or "").strip().lower()
+    if provider:
+        return provider
+    return serp_provider() or "serpapi"
+
+
+def maps_configured() -> bool:
+    return bool(maps_api_key()) and maps_provider() in {
+        "serpapi",
+        "serp_api",
+        "serp",
+        "google_maps",
+        "googlemaps",
+    }
 
 
 def country_code(value: str | None) -> str:
@@ -401,3 +430,280 @@ async def search_google(
     if resolved.get("warning"):
         normalized["location_warning"] = resolved["warning"]
     return normalized
+
+
+def maps_ll(latitude: float, longitude: float, zoom: str = "15.1z") -> str:
+    """Build the SerpAPI Google Maps `ll` value: @lat,lng,zoom."""
+    return f"@{float(latitude):.7f},{float(longitude):.7f},{zoom}"
+
+
+def normalize_maps_local_results(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = payload.get("local_results")
+    if isinstance(raw, dict):
+        places = raw.get("places") or []
+    elif isinstance(raw, list):
+        places = raw
+    else:
+        places = []
+    rows: list[dict[str, Any]] = []
+    for index, place in enumerate(places, start=1):
+        if not isinstance(place, dict):
+            continue
+        website = place.get("website") or place.get("link")
+        position = place.get("position")
+        try:
+            rank = int(position) if position is not None else index
+        except (TypeError, ValueError):
+            rank = index
+        rows.append(
+            {
+                "position": rank,
+                "title": place.get("title"),
+                "website": website,
+                "domain": url_hostname(website) or None,
+                "address": place.get("address"),
+                "place_id": place.get("place_id"),
+                "data_cid": place.get("data_cid"),
+                "rating": place.get("rating"),
+                "reviews": place.get("reviews"),
+            }
+        )
+    return rows
+
+
+def _maps_name_matches(title: str | None, business_name: str | None) -> bool:
+    wanted = normalize_keyword(business_name)
+    found = normalize_keyword(title)
+    if not wanted or not found:
+        return False
+    if wanted == found:
+        return True
+    padded_title = f" {found} "
+    padded_name = f" {wanted} "
+    return padded_name in padded_title or padded_title in padded_name
+
+
+def find_maps_ranking(
+    local_results: list[dict[str, Any]],
+    *,
+    domain: str | None = None,
+    business_name: str | None = None,
+) -> dict[str, Any] | None:
+    """Return the first Google Maps place that matches the tracked business."""
+    target = normalize_domain(domain) if domain else None
+    wanted_name = (business_name or "").strip() or None
+    if not target and not wanted_name:
+        return None
+    for row in local_results:
+        host = row.get("domain") or url_hostname(row.get("website"))
+        domain_hit = bool(target and domain_matches(host, target, include_subdomains=True))
+        name_hit = bool(wanted_name and _maps_name_matches(row.get("title"), wanted_name))
+        if target and domain_hit:
+            return row
+        if not target and name_hit:
+            return row
+    return None
+
+
+async def search_google_maps(
+    q: str,
+    *,
+    latitude: float,
+    longitude: float,
+    zoom: str = "15.1z",
+) -> dict[str, Any]:
+    query_text = (q or "").strip()
+    if not query_text:
+        raise ValueError("Search query is required")
+    request_query = {
+        "engine": "google_maps",
+        "q": query_text,
+        "ll": maps_ll(latitude, longitude, zoom),
+        "type": "search",
+        "hl": "en",
+    }
+    preview = f"{SERPAPI_ENDPOINT}?{urlencode({k: v for k, v in request_query.items()})}"
+    if not maps_configured():
+        return {
+            "status": "unavailable",
+            "provider": "serpapi",
+            "engine": "google_maps",
+            "query": query_text,
+            "ll": request_query["ll"],
+            "local_results": [],
+            "message": "SERP_API_KEY is missing. Google Maps ranks stay unavailable and are not invented.",
+            "request_preview": preview,
+        }
+    payload = await fetch_serpapi({**request_query, "api_key": maps_api_key()})
+    return {
+        "status": "available",
+        "provider": "serpapi",
+        "engine": "google_maps",
+        "query": query_text,
+        "ll": request_query["ll"],
+        "local_results": normalize_maps_local_results(payload),
+        "search_information": payload.get("search_information") or {},
+        "disclaimer": "Map ranks come from SerpAPI Google Maps local_results. Missing businesses stay unavailable.",
+    }
+
+
+_AI_CHROME = (
+    "[Highlight start]",
+    "[Highlight end]",
+    "Go to product viewer dialog for this item.",
+    "Go to product viewer dialog for this item",
+)
+
+
+def _clean_ai_text(value: str) -> str:
+    text = value or ""
+    for token in _AI_CHROME:
+        text = text.replace(token, " ")
+    return " ".join(text.split())
+
+
+def flatten_ai_text_blocks(blocks: list[Any] | None) -> str:
+    """Join measured AI answer blocks into plain text. Empty blocks stay empty."""
+    lines: list[str] = []
+
+    def walk(items: list[Any] | None) -> None:
+        for block in items or []:
+            if not isinstance(block, dict):
+                continue
+            text = _clean_ai_text(str(block.get("snippet") or block.get("text") or ""))
+            title = _clean_ai_text(str(block.get("title") or ""))
+            if title and title != text:
+                lines.append(title)
+            if text:
+                lines.append(text)
+            walk(block.get("text_blocks") or [])
+            for item in block.get("list") or []:
+                if not isinstance(item, dict):
+                    continue
+                bit = " ".join(
+                    part
+                    for part in (
+                        _clean_ai_text(str(item.get("title") or "")),
+                        _clean_ai_text(str(item.get("snippet") or item.get("text") or "")),
+                    )
+                    if part
+                )
+                if bit:
+                    lines.append(bit)
+                walk(item.get("text_blocks") or [])
+
+    walk(blocks)
+    return "\n".join(lines).strip()
+
+
+def sources_from_ai_references(references: list[Any] | None, *, origin: str) -> list[dict[str, Any]]:
+    """Keep only cited URLs that the AI answer actually returned."""
+    sources: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for ref in references or []:
+        if not isinstance(ref, dict):
+            continue
+        url = str(ref.get("link") or ref.get("url") or "").strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        sources.append(
+            {
+                "url": url,
+                "title": ref.get("title") or ref.get("source"),
+                "origin": origin,
+            }
+        )
+    return sources
+
+
+def parse_google_ai_answer(payload: dict[str, Any], *, engine: str) -> dict[str, Any] | None:
+    """Extract a measured Google AI answer and its cited references."""
+    overview = payload.get("ai_overview") if isinstance(payload.get("ai_overview"), dict) else {}
+    markdown = str(payload.get("reconstructed_markdown") or overview.get("reconstructed_markdown") or "").strip()
+    blocks = payload.get("text_blocks") or overview.get("text_blocks") or []
+    references = payload.get("references") or overview.get("references") or []
+    flattened = flatten_ai_text_blocks(blocks if isinstance(blocks, list) else [])
+    answer = flattened or _clean_ai_text(markdown)
+    sources = sources_from_ai_references(references if isinstance(references, list) else [], origin=engine)
+    if not answer and not sources:
+        return None
+    return {
+        "status": "available",
+        "provider": engine,
+        "engine": engine,
+        "answer": answer,
+        "sources": sources,
+        "page_token": overview.get("page_token") or payload.get("page_token"),
+    }
+
+
+async def search_google_ai_answer(q: str) -> dict[str, Any]:
+    """Fetch a live Google AI Mode / AI Overview answer with cited sources."""
+    query_text = (q or "").strip()
+    if not query_text:
+        raise ValueError("Search query is required")
+    if not serpapi_configured():
+        return {
+            "status": "unavailable",
+            "provider": "google_ai_mode",
+            "query": query_text,
+            "answer": None,
+            "sources": [],
+            "message": "SERP_API_KEY is missing. Google AI answers stay unavailable and are not invented.",
+        }
+    mode_payload = await fetch_serpapi(
+        {
+            "engine": "google_ai_mode",
+            "q": query_text,
+            "hl": "en",
+            "gl": "us",
+            "api_key": serp_api_key(),
+        }
+    )
+    parsed = parse_google_ai_answer(mode_payload, engine="google_ai_mode")
+    if parsed and parsed.get("answer"):
+        parsed["query"] = query_text
+        parsed["disclaimer"] = (
+            "Answer text and citations come from Google AI Mode via SerpAPI. Mentions are measured, never invented."
+        )
+        return parsed
+    search_payload = await fetch_serpapi(
+        {
+            "engine": "google",
+            "q": query_text,
+            "hl": "en",
+            "gl": "us",
+            "google_domain": "google.com",
+            "api_key": serp_api_key(),
+        }
+    )
+    parsed = parse_google_ai_answer(search_payload, engine="google_ai_overview")
+    token = None
+    if parsed:
+        token = parsed.get("page_token")
+    elif isinstance(search_payload.get("ai_overview"), dict):
+        token = search_payload["ai_overview"].get("page_token")
+    if (not parsed or not parsed.get("answer")) and token:
+        overview_payload = await fetch_serpapi(
+            {
+                "engine": "google_ai_overview",
+                "page_token": token,
+                "api_key": serp_api_key(),
+            }
+        )
+        parsed = parse_google_ai_answer(overview_payload, engine="google_ai_overview")
+    if parsed and (parsed.get("answer") or parsed.get("sources")):
+        parsed["query"] = query_text
+        parsed["disclaimer"] = (
+            "Answer text and citations come from Google AI Overview via SerpAPI. Mentions are measured, never invented."
+        )
+        return parsed
+    return {
+        "status": "unavailable",
+        "provider": "google_ai_overview",
+        "query": query_text,
+        "answer": None,
+        "sources": [],
+        "message": "Google did not return an AI Overview or AI Mode answer for this prompt.",
+    }

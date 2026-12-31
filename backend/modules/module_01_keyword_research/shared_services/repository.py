@@ -523,6 +523,17 @@ class MemoryModuleRepository:
     async def list_ga_rows(self, site_id: str) -> list[dict[str, Any]]:
         return [deepcopy(item) for item in self.ga_rows if item["site_id"] == site_id]
 
+    async def replace_ga_rows(self, site_id: str, source: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        self.ga_rows = [
+            item
+            for item in self.ga_rows
+            if not (item.get("site_id") == site_id and item.get("source") == source)
+        ]
+        stored = []
+        for row in rows:
+            stored.append(await self.add_ga_row(site_id=site_id, source=source, **row))
+        return stored
+
     async def add_ai_mention(self, **fields: Any) -> dict[str, Any]:
         tracked_at = fields.get("tracked_at") or _now()
         record = {"id": _id(), **fields, "tracked_at": tracked_at}
@@ -1440,6 +1451,17 @@ class PostgresModuleRepository(MemoryModuleRepository):
             "SELECT * FROM kr_ga_rows WHERE site_id = %s ORDER BY created_at DESC",
             (site_id,),
         )
+
+    async def replace_ga_rows(self, site_id: str, source: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        await self._run(
+            self._execute,
+            "DELETE FROM kr_ga_rows WHERE site_id = %s AND source = %s",
+            (site_id, source),
+        )
+        stored = []
+        for row in rows:
+            stored.append(await self.add_ga_row(site_id=site_id, source=source, **row))
+        return stored
 
     async def add_ai_mention(self, **fields: Any) -> dict[str, Any]:
         row = await self._run(

@@ -7,6 +7,7 @@ import io
 import pytest
 
 from modules.module_01_keyword_research.cannibalization.analysis import detect_cannibalization
+from modules.module_01_keyword_research.keywords_explorer.crawler_integration.keyword_fetch import plain_crawl_message
 from modules.module_01_keyword_research.keywords_explorer import keyword_suggestions
 from modules.module_01_keyword_research.keywords_explorer.repository import (
     get_keyword_repository,
@@ -160,6 +161,284 @@ def test_cannibalization_ignores_lookalike_domain_pages():
     }
 
 
+def test_cannibalization_ignores_shared_brand_titles_and_footer_headings():
+    def page(slug: str, title: str, h1: str) -> dict:
+        return {
+            "page_id": slug,
+            "hostname": "docs.example",
+            "url": f"https://docs.example/{slug}",
+            "title": f"{title} - Example Docs",
+            "body_text": f"{h1} unique {slug} content for this section.",
+            "html": f"<h1>{h1}</h1><h4>Terms and policies</h4><h4>Social</h4>",
+            "headings": {"h1": [h1], "h4": ["Terms and policies", "Social"]},
+        }
+
+    pages = [
+        page("tools", "Tools", "Tools"),
+        page("learn", "Getting started", "Getting started"),
+        page("governance", "Governance", "Governance"),
+        page("community", "Community", "Community"),
+        page("funding", "Funding", "Funding"),
+        page("install", "Install", "Install"),
+    ]
+    cases = detect_cannibalization("docs.example", pages)
+    keywords = {case["keyword"] for case in cases}
+    assert "terms and policies" not in keywords
+    assert "social" not in keywords
+    assert "example docs" not in keywords
+    assert cases == []
+
+
+def test_cannibalization_still_detects_near_duplicate_topic_pages():
+    pages = [
+        {
+            "page_id": "beans",
+            "hostname": "coffee.example",
+            "url": "https://coffee.example/beans",
+            "title": "Best Coffee Beans Guide",
+            "body_text": "Buy arabica coffee beans for espresso at home.",
+            "html": "<h1>Best Coffee Beans</h1>",
+            "headings": {"h1": ["Best Coffee Beans"], "h2": ["Arabica coffee beans"]},
+        },
+        {
+            "page_id": "best-beans",
+            "hostname": "coffee.example",
+            "url": "https://coffee.example/best-beans",
+            "title": "Best Coffee Beans Review",
+            "body_text": "Compare the best coffee beans for home espresso.",
+            "html": "<h1>Best Coffee Beans Review</h1>",
+            "headings": {"h1": ["Best Coffee Beans Review"], "h2": ["Coffee beans comparison"]},
+        },
+        {
+            "page_id": "careers",
+            "hostname": "coffee.example",
+            "url": "https://coffee.example/careers",
+            "title": "Careers and Office Hours",
+            "body_text": "Join the team. Warehouse note about shipping.",
+            "html": "<h1>Join the team</h1>",
+            "headings": {"h1": ["Join the team"], "h2": ["Office hours"]},
+        },
+    ]
+    cases = detect_cannibalization("coffee.example", pages)
+    competing = {url["url"] for case in cases for url in case["urls"]}
+    assert "https://coffee.example/beans" in competing
+    assert "https://coffee.example/best-beans" in competing
+    assert "https://coffee.example/careers" not in competing
+
+
+@pytest.mark.asyncio
+async def test_cannibalization_attaches_www_rank_and_lists_canonical_domain(client):
+    from tests.test_module_01_verification import seed_page
+
+    headers = auth_header(client)
+    await seed_page(
+        "https://coffee.example/beans",
+        "coffee.example",
+        "Best Coffee Beans Guide",
+        "<html><body><h1>Best Coffee Beans</h1><p>Buy arabica coffee beans for espresso.</p></body></html>",
+        {"h1": ["Best Coffee Beans"], "h2": ["Arabica coffee beans"]},
+    )
+    await seed_page(
+        "https://coffee.example/best-beans",
+        "coffee.example",
+        "Best Coffee Beans Review",
+        "<html><body><h1>Best Coffee Beans Review</h1><p>Compare the best coffee beans for home espresso.</p></body></html>",
+        {"h1": ["Best Coffee Beans Review"], "h2": ["Coffee beans comparison"]},
+    )
+    first = client.post("/api/module-01/cannibalization/run", json={"domain": "www.coffee.example"}, headers=headers)
+    assert first.status_code == 200
+    assert first.json()["domain"] == "coffee.example"
+    assert first.json()["count"] >= 1
+    keyword = first.json()["cases"][0]["keyword"]
+    project = client.post(
+        "/api/module-01/rank-tracker/projects",
+        json={"domain": "www.coffee.example", "name": "Coffee", "device": "desktop", "country": "US"},
+        headers=headers,
+    )
+    assert project.status_code == 200
+    project_id = project.json()["id"]
+    added = client.post(
+        f"/api/module-01/rank-tracker/projects/{project_id}/keywords",
+        json={"keyword": keyword},
+        headers=headers,
+    )
+    assert added.status_code == 200
+    imported = client.post(
+        f"/api/module-01/rank-tracker/projects/{project_id}/rankings/import",
+        json={
+            "source": "authorized_import",
+            "rows": [{"keyword": keyword, "position": 4, "ranking_url": "https://www.coffee.example/beans"}],
+        },
+        headers=headers,
+    )
+    assert imported.status_code == 200
+    rerun = client.post("/api/module-01/cannibalization/run", json={"domain": "coffee.example"}, headers=headers)
+    assert rerun.status_code == 200
+    ranked = [
+        url
+        for case in rerun.json()["cases"]
+        for url in case["competing_urls"]
+        if url["url"] == "https://coffee.example/beans"
+    ]
+    assert ranked
+    assert ranked[0]["ranking_position"] == 4
+    listed = client.get("/api/module-01/cannibalization", params={"domain": "www.coffee.example"}, headers=headers)
+    assert listed.status_code == 200
+    assert listed.json()["count"] >= 1
+
+
+def test_cannibalization_ignores_brand_token_title_overlap():
+    def page(slug: str, title: str, h1: str, extra_h2: str) -> dict:
+        return {
+            "page_id": slug,
+            "hostname": "brand.example",
+            "url": f"https://brand.example/{slug}",
+            "title": f"{title} - Brand",
+            "body_text": f"{h1} unique {slug} copy.",
+            "html": f"<h1>{h1}</h1><h2>{extra_h2}</h2>",
+            "headings": {"h1": [h1], "h2": [extra_h2, "Why Brand is the best place to shop"]},
+        }
+
+    pages = [
+        page("watch", "Brand Watch", "Brand Watch", "Explore the lineup"),
+        page("homeview", "Brand HomeView", "Welcome, Brand HomeView", "Meet HomeView"),
+        page("phone", "Phone", "Phone", "Explore the lineup"),
+        page("tablet", "Tablet", "Tablet", "Explore the lineup"),
+        page("laptop", "Laptop", "Laptop", "Explore the lineup"),
+    ]
+    cases = detect_cannibalization("brand.example", pages)
+    competing = {url["url"] for case in cases for url in case["urls"]}
+    assert "https://brand.example/watch" not in competing
+    assert "https://brand.example/homeview" not in competing
+    assert cases == []
+
+
+def test_cannibalization_detects_identical_locale_titles():
+    def page(path: str) -> dict:
+        return {
+            "page_id": path,
+            "hostname": "brand.example",
+            "url": f"https://brand.example/{path}/",
+            "title": "Internet for people, not profit",
+            "body_text": "Welcome to Brand. Internet for people, not profit.",
+            "html": "<h1>Welcome to Brand</h1>",
+            "headings": {"h1": ["Welcome to Brand"]},
+        }
+
+    pages = [
+        page("en-US"),
+        page("ach"),
+        page("br"),
+        {
+            "page_id": "about",
+            "hostname": "brand.example",
+            "url": "https://brand.example/about/",
+            "title": "Learn about Brand",
+            "body_text": "Company history.",
+            "html": "<h1>Guard the open internet</h1>",
+            "headings": {"h1": ["Guard the open internet"]},
+        },
+        {
+            "page_id": "privacy",
+            "hostname": "brand.example",
+            "url": "https://brand.example/privacy/",
+            "title": "Cookie settings",
+            "body_text": "Manage cookies.",
+            "html": "<h1>Cookie settings</h1>",
+            "headings": {"h1": ["Cookie settings"]},
+        },
+        {
+            "page_id": "vpn",
+            "hostname": "brand.example",
+            "url": "https://brand.example/vpn/",
+            "title": "Private browsing VPN",
+            "body_text": "Encrypt traffic on public wifi.",
+            "html": "<h1>Private browsing VPN</h1>",
+            "headings": {"h1": ["Private browsing VPN"]},
+        },
+    ]
+    cases = detect_cannibalization("brand.example", pages)
+    competing = {url["url"] for case in cases for url in case["urls"]}
+    assert "https://brand.example/en-US/" in competing
+    assert "https://brand.example/ach/" in competing
+    assert "https://brand.example/br/" in competing
+    assert "https://brand.example/about/" not in competing
+    identical = [
+        case
+        for case in cases
+        if {item["url"] for item in case["urls"]}
+        >= {"https://brand.example/en-US/", "https://brand.example/ach/", "https://brand.example/br/"}
+    ]
+    assert identical
+
+
+def test_cannibalization_ignores_repeated_storefront_title_templates():
+    def page(slug: str, title: str, h1: str = "") -> dict:
+        headings = {"h1": [h1]} if h1 else {}
+        return {
+            "page_id": slug,
+            "hostname": "mi.example",
+            "url": f"https://mi.example/us/{slug}",
+            "title": title,
+            "body_text": f"{title} unique {slug} copy.",
+            "html": f"<h1>{h1 or title}</h1>",
+            "headings": headings,
+        }
+
+    pages = [
+        page("", "Xiaomi United States | Xiaomi Official Website", "Xiaomi United States | Xiaomi Official Website"),
+        page("support", "Xiaomi United States"),
+        page("smart-home", "Xiaomi United States"),
+        page("wearables", "Xiaomi United States"),
+        page("life-style", "Xiaomi United States"),
+        page("product-list/tv-media", "TVs & Media, Xiaomi United States Online"),
+        page("product-list/environment-appliance", "Environment Appliance, Xiaomi United States Online"),
+        page("product/xiaomi-sound-outdoor", "Xiaomi Sound Outdoor | Xiaomi United States | All Specs, Features", "Xiaomi Sound Outdoor Overview"),
+        page("product/xiaomi-sound-pocket", "Xiaomi Sound Pocket | Xiaomi United States | All Specs, Features", "Xiaomi Sound Pocket Overview"),
+        page("product/xiaomi-tv-stick-4k", "Xiaomi TV Stick 4K | Xiaomi United States | All Specs, Features", "Xiaomi TV Stick 4K Overview"),
+        page("sitemap", "Sitemap - Mi Xiaomi United States", "Sitemap"),
+        page("select-location", "Select Location - Mi Xiaomi United States"),
+    ]
+    cases = detect_cannibalization("mi.example", pages)
+    keywords = {case["keyword"] for case in cases}
+    competing = {url["url"] for case in cases for url in case["urls"]}
+    assert "united states" not in keywords
+    assert "states all specs" not in keywords
+    assert "united states online" not in keywords
+    assert "https://mi.example/us/product/xiaomi-sound-outdoor" not in competing
+    assert "https://mi.example/us/product-list/tv-media" not in competing
+    assert "https://mi.example/us/support" not in competing
+    assert cases == []
+
+
+def test_cannibalization_ignores_docs_template_titles():
+    def page(slug: str, title: str, h1: str) -> dict:
+        return {
+            "page_id": slug,
+            "hostname": "docs.example",
+            "url": f"https://docs.example/{slug}",
+            "title": f"{title} — Python 3.15.3 documentation",
+            "body_text": f"{h1} unique {slug} documentation body.",
+            "html": f"<h1>{h1}</h1>",
+            "headings": {"h1": [h1], "h2": ["Navigation", "This page"]},
+        }
+
+    pages = [
+        page("tutorial", "The Python Tutorial", "The Python Tutorial"),
+        page("library", "The Python standard library", "The Python standard library"),
+        page("reference", "The Python Language Reference", "The Python Language Reference"),
+        page("faq", "Python Frequently Asked Questions", "Python Frequently Asked Questions"),
+        page("howto", "Topic guides", "Topic guides"),
+        page("installing", "Installing Python modules", "Installing Python modules"),
+    ]
+    cases = detect_cannibalization("docs.example", pages)
+    competing = {url["url"] for case in cases for url in case["urls"]}
+    assert "https://docs.example/tutorial" not in competing
+    assert "https://docs.example/library" not in competing
+    assert "https://docs.example/reference" not in competing
+    assert cases == []
+
+
 @pytest.mark.asyncio
 async def test_funnel_reports_sort_out_of_order_events_chronologically(client):
     headers = auth_header(client)
@@ -290,6 +569,90 @@ def test_map_detail_prefers_explicit_import_over_creation_baseline(client):
     compared_center = next(cell for cell in comparison["cells"] if cell["row_index"] == 1 and cell["col_index"] == 1)
     assert compared_center["position_a"] == 4
     assert compared_center["position_b"] is None
+
+
+def test_map_check_without_key_keeps_ranks_unavailable(client):
+    headers = auth_header(client)
+    created = client.post(
+        "/api/module-01/map-rank/projects",
+        json={
+            "keyword": "pizza",
+            "latitude": 40.7455096,
+            "longitude": -74.0083012,
+            "radius_km": 2,
+            "grid_size": 3,
+            "domain": "littleitalypizza.com",
+        },
+        headers=headers,
+    ).json()
+    checked = client.post(
+        f"/api/module-01/map-rank/projects/{created['id']}/check",
+        json={"keyword": "pizza"},
+        headers=headers,
+    )
+    assert checked.status_code == 200
+    payload = checked.json()
+    assert payload["checked"] == 0
+    assert all(cell["position"] is None for cell in payload["cells"])
+    assert all(cell["position_status"] == "unavailable" for cell in payload["cells"])
+    assert "SERP_API_KEY is missing" in payload["message"]
+
+
+def test_map_check_stores_serpapi_google_maps_positions(client, monkeypatch):
+    monkeypatch.setenv("SERP_API_KEY", "test-key")
+    monkeypatch.setenv("SERP_PROVIDER", "serpapi")
+
+    async def fake_maps(q, *, latitude, longitude, zoom="15.1z"):
+        assert q == "pizza"
+        assert zoom == "15.1z"
+        return {
+            "status": "available",
+            "local_results": [
+                {
+                    "position": 1,
+                    "title": "Joe's Pizza Broadway",
+                    "website": "http://joespizzanyc.com/",
+                    "domain": "joespizzanyc.com",
+                },
+                {
+                    "position": 2,
+                    "title": "Little Italy Pizza",
+                    "website": "https://www.littleitalypizza.com/",
+                    "domain": "www.littleitalypizza.com",
+                },
+            ],
+        }
+
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.service.search_google_maps",
+        fake_maps,
+    )
+    headers = auth_header(client)
+    created = client.post(
+        "/api/module-01/map-rank/projects",
+        json={
+            "keyword": "pizza",
+            "latitude": 40.7455096,
+            "longitude": -74.0083012,
+            "radius_km": 2,
+            "grid_size": 3,
+            "domain": "littleitalypizza.com",
+            "business_name": "Little Italy Pizza",
+        },
+        headers=headers,
+    ).json()
+    checked = client.post(
+        f"/api/module-01/map-rank/projects/{created['id']}/check",
+        json={"keyword": "pizza"},
+        headers=headers,
+    )
+    assert checked.status_code == 200
+    payload = checked.json()
+    assert payload["checked"] == 9
+    assert payload["ranked_cells"] == 9
+    assert all(cell["position"] == 2 for cell in payload["cells"])
+    assert all(cell["source"] == "serpapi_google_maps" for cell in payload["cells"])
+    assert "Found a rank in 9 cells" in payload["message"]
 
 
 @pytest.mark.asyncio
@@ -532,15 +895,28 @@ def test_discover_domain_with_seed_keeps_domain_discovery_and_filters(client):
     assert len(unmatched.json().get("keywords") or []) == payload["total_discovered"]
 
 
+def test_plain_crawl_message_explains_partial_save():
+    message = plain_crawl_message(hostname="www.sap.com", saved_pages=1, attempted=12, failed=11)
+    assert "Saved 1 page from sap.com" in message
+    assert "tried 12 pages" in message
+    assert "11 pages could not be saved" in message
+    assert "at least 2 saved pages" in message
+    assert "indexed" not in message.lower()
+    assert "Module 01" not in message
+
+
 def test_cannibalization_crawl_endpoint_is_bounded(client, monkeypatch):
     called = {}
 
-    async def fake_crawl(urls):
+    async def fake_crawl(domain, urls, **kwargs):
+        called["domain"] = domain
         called["urls"] = urls
-        return {"started": True, "seeds": urls, "indexed_urls": urls, "message": "ok"}
+        called["kwargs"] = kwargs
+        seeds = urls or [kwargs.get("start_url")]
+        return {"started": True, "seeds": seeds, "indexed_urls": seeds, "pages_indexed": len(seeds), "message": "ok"}
 
     monkeypatch.setattr(
-        "modules.module_01_keyword_research.cannibalization.routes.crawl_seed_urls",
+        "modules.module_01_keyword_research.cannibalization.routes.crawl_module_domain_pages",
         fake_crawl,
     )
     headers = auth_header(client)
@@ -551,10 +927,18 @@ def test_cannibalization_crawl_endpoint_is_bounded(client, monkeypatch):
     )
     assert resp.status_code == 200
     assert resp.json()["domain"] == "docs.python.org"
+    assert called["domain"] == "docs.python.org"
     assert len(called["urls"]) == 2
-    default = client.post("/api/module-01/cannibalization/crawl", json={"domain": "docs.python.org"}, headers=headers)
+    default = client.post(
+        "/api/module-01/cannibalization/crawl",
+        json={"domain": "https://www.mi.com/us/"},
+        headers=headers,
+    )
     assert default.status_code == 200
-    assert called["urls"] == ["https://docs.python.org"]
+    assert default.json()["domain"] == "mi.com"
+    assert called["urls"] == []
+    assert called["kwargs"]["path"] == "/us"
+    assert called["kwargs"]["start_url"].startswith("https://www.mi.com/us")
 
 
 def test_analytics_collect_accepts_occurred_at_and_date_filter(client):

@@ -61,6 +61,7 @@ class KeywordRepository(Protocol):
     async def list_all_keywords(self, market: str, language: str) -> list[dict[str, Any]]: ...
     async def delete_keyword(self, keyword_id: str) -> bool: ...
     async def upsert_metrics(self, keyword_id: str, **fields: Any) -> dict[str, Any]: ...
+    async def upsert_volume_metrics(self, keyword_id: str, **fields: Any) -> dict[str, Any]: ...
     async def upsert_source(self, keyword_id: str, **fields: Any) -> dict[str, Any]: ...
     async def list_sources(self, keyword_id: str) -> list[dict[str, Any]]: ...
     async def upsert_suggestion(self, **fields: Any) -> dict[str, Any]: ...
@@ -246,6 +247,26 @@ class MemoryKeywordRepository:
         }
         self.metrics[keyword_id] = record
         return deepcopy(record)
+
+    async def upsert_volume_metrics(self, keyword_id: str, **fields: Any) -> dict[str, Any]:
+        existing = self.metrics.get(keyword_id, {})
+        record = await self.upsert_metrics(
+            keyword_id,
+            difficulty=existing.get("difficulty"),
+            difficulty_method=existing.get("difficulty_method"),
+            difficulty_signals=existing.get("difficulty_signals") or {},
+            search_volume=fields.get("search_volume"),
+            cpc=fields.get("cpc"),
+            volume_status=fields.get("volume_status") or "available",
+            cpc_status=fields.get("cpc_status") or "available",
+            calculated_at=fields.get("calculated_at"),
+        )
+        keyword = self.keywords.get(keyword_id)
+        if keyword:
+            keyword["search_volume"] = fields.get("search_volume")
+            keyword["cpc"] = fields.get("cpc")
+            keyword["updated_at"] = _now()
+        return record
 
     async def upsert_source(self, keyword_id: str, **fields: Any) -> dict[str, Any]:
         records = self.sources.setdefault(keyword_id, [])
@@ -965,6 +986,38 @@ class PostgresKeywordRepository:
                 json.dumps(fields.get("difficulty_signals") or {}),
                 fields.get("calculated_at"),
             ),
+        )
+        return row or {}
+
+    async def upsert_volume_metrics(self, keyword_id: str, **fields: Any) -> dict[str, Any]:
+        row = await self._run(
+            self._fetchone,
+            """
+            INSERT INTO ke_keyword_metrics (
+                keyword_id, search_volume, cpc, volume_status, cpc_status, calculated_at
+            ) VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (keyword_id) DO UPDATE SET
+                search_volume = EXCLUDED.search_volume,
+                cpc = EXCLUDED.cpc,
+                volume_status = EXCLUDED.volume_status,
+                cpc_status = EXCLUDED.cpc_status,
+                calculated_at = EXCLUDED.calculated_at,
+                updated_at = NOW()
+            RETURNING *
+            """,
+            (
+                keyword_id,
+                fields.get("search_volume"),
+                fields.get("cpc"),
+                fields.get("volume_status") or "available",
+                fields.get("cpc_status") or "available",
+                fields.get("calculated_at"),
+            ),
+        )
+        await self._run(
+            self._fetchone,
+            "UPDATE ke_keywords SET search_volume = %s, cpc = %s, updated_at = NOW() WHERE id = %s RETURNING id",
+            (fields.get("search_volume"), fields.get("cpc"), keyword_id),
         )
         return row or {}
 

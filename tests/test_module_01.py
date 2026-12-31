@@ -557,7 +557,9 @@ def test_analytics_events_and_gsc_analyze(client):
     assert gsc.json()["connected"] is False
 
 
-def test_map_rank_missing_cells_and_ai_separation(client):
+def test_map_rank_missing_cells_and_ai_separation(client, monkeypatch):
+    monkeypatch.delenv("AI_SEARCH_API_KEY", raising=False)
+    monkeypatch.delenv("AI_SEARCH_PROVIDER", raising=False)
     headers = auth_header(client)
     created = client.post(
         "/api/module-01/map-rank/projects",

@@ -9,8 +9,13 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from typing import Any
 
-from modules.module_01_keyword_research.cannibalization.analysis import detect_cannibalization
+from modules.module_01_keyword_research.cannibalization.analysis import (
+    canonical_ranking_url,
+    canonical_report_domain,
+    detect_cannibalization,
+)
 from modules.module_01_keyword_research.personal_keyword_difficulty.analysis import calculate_personal_kd
+from modules.module_01_keyword_research.shared_services.gemini import GeminiApiError, check_ai_answer
 from modules.module_01_keyword_research.shared_services.repository import ModuleRepositoryError, get_module_repository
 from modules.module_01_keyword_research.shared_services.geo import generate_grid
 from modules.module_01_keyword_research.shared_services.integrations import (
@@ -34,9 +39,11 @@ from modules.module_01_keyword_research.shared_services.crawler_adapter import g
 from modules.module_01_keyword_research.shared_services.serpapi import (
     SerpApiError,
     find_domain_ranking,
+    find_maps_ranking,
     location_for,
     resolve_search_location,
     search_google,
+    search_google_maps,
 )
 from modules.module_01_keyword_research.keywords_explorer.metric_filters import matches_metric_filters
 from modules.module_01_keyword_research.keywords_explorer.related_keywords import find_related_keywords
@@ -1104,16 +1111,22 @@ class KeywordResearchService:
 
     async def run_cannibalization(self, user_id: str | None, domain: str) -> dict[str, Any]:
         await self.ensure_ready()
-        normalized = normalize_domain(domain)
+        normalized = canonical_report_domain(normalize_domain(domain) or "")
         if not normalized:
             raise Module01Error("Invalid domain")
         pages = await get_crawler_adapter().pages_for_domain(normalized)
+        indexed_urls = [str(page.get("url") or "") for page in pages if page.get("url")]
         if not pages:
             return {
                 "status": "no_crawler_data",
                 "domain": normalized,
                 "cases": [],
-                "message": "No indexed pages were found. Cannibalization analysis does not start a crawl.",
+                "pages_indexed": 0,
+                "indexed_urls": [],
+                "message": (
+                    f"No pages are saved for {normalized} yet. "
+                    "Click Save pages from this website first, then check again."
+                ),
             }
         detected = detect_cannibalization(normalized, pages)
         ranking_lookup = await self.ranking_urls_for_domain(user_id, normalized)
@@ -1122,7 +1135,8 @@ class KeywordResearchService:
             urls_payload = []
             ranked_urls = 0
             for item in case["urls"]:
-                rank = ranking_lookup.get(item.get("url") or "")
+                page_url = canonical_ranking_url(item.get("url"))
+                rank = ranking_lookup.get((page_url, normalize_keyword(case["normalized_keyword"])))
                 if rank:
                     ranked_urls += 1
                 urls_payload.append(
@@ -1148,7 +1162,44 @@ class KeywordResearchService:
             urls = await self.repo.replace_cannibal_urls(record["id"], urls_payload)
             await self.repo.add_cannibal_history(record["id"], {"urls": urls, "similarity": case["similarity"]})
             stored.append({**record, "competing_urls": urls})
-        return {"status": "ok", "domain": normalized, "count": len(stored), "cases": stored}
+        detected_keywords = {case["normalized_keyword"] for case in detected}
+        for existing in await self.repo.list_cannibal_cases(None, user_id):
+            existing_domain = canonical_report_domain(str(existing.get("domain") or ""))
+            if existing_domain != normalized:
+                continue
+            if existing.get("review_status") == "dismissed":
+                continue
+            if (
+                existing.get("normalized_keyword") in detected_keywords
+                and str(existing.get("domain") or "") == normalized
+            ):
+                continue
+            await self.repo.update_cannibal_case(
+                str(existing["id"]),
+                review_status="dismissed",
+                notes="No longer detected on re-analyze.",
+            )
+        page_word = "page" if len(pages) == 1 else "pages"
+        case_word = "case" if len(stored) == 1 else "cases"
+        if stored:
+            message = f"Checked {len(pages)} saved {page_word} for {normalized}. Found {len(stored)} cannibalization {case_word}."
+        else:
+            message = f"Checked {len(pages)} saved {page_word} for {normalized}. No cannibalization cases were found."
+        if len(pages) < 2:
+            message = (
+                f"Only {len(pages)} saved {page_word} for {normalized}. "
+                "The report needs at least 2 pages to compare, so no result is available yet. "
+                "Save more pages from this website first."
+            )
+        return {
+            "status": "ok",
+            "domain": normalized,
+            "count": len(stored),
+            "cases": stored,
+            "pages_indexed": len(pages),
+            "indexed_urls": indexed_urls[:12],
+            "message": message,
+        }
 
     async def create_map_project(self, user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         await self.ensure_ready()
@@ -1200,7 +1251,11 @@ class KeywordResearchService:
             "grid": stored_points,
             "results": stored_results,
             "ranking_status": "unavailable",
-            "message": "Grid coordinates were stored. Rankings stay unavailable until an authorized Maps source is connected.",
+            "message": (
+                "Grid coordinates were stored. Click Check map rankings to fetch live Google Maps positions."
+                if maps_source_available()
+                else "Grid coordinates were stored. Rankings stay unavailable until SERP_API_KEY is set for Google Maps checks."
+            ),
         }
 
     async def map_detail(self, project_id: str, user_id: str, keyword: str | None = None, tracked_on: str | None = None) -> dict[str, Any]:
@@ -1317,6 +1372,86 @@ class KeywordResearchService:
                 }
             )
         return {"project_id": project_id, "keyword": left["keyword"], "radius_km": left.get("radius_km"), "cells": comparison}
+
+    async def check_map_rankings(
+        self,
+        project_id: str,
+        user_id: str,
+        keyword: str | None = None,
+    ) -> dict[str, Any]:
+        project = await self.repo.get_map_project(project_id)
+        if not project or str(project.get("user_id")) != str(user_id):
+            raise Module01Error("Map project not found")
+        selected = (keyword or project.get("keyword") or "").strip()
+        if not selected:
+            raise Module01Error("A local keyword is required to check Google Maps ranks")
+        domain = (project.get("domain") or "").strip() or None
+        business_name = (project.get("business_name") or "").strip() or None
+        if not domain and not business_name:
+            raise Module01Error("Add a business domain or business name before checking Google Maps ranks")
+        if not maps_source_available():
+            detail = await self.map_detail(project_id, user_id, keyword=selected)
+            detail["ranking_status"] = "unavailable"
+            detail["checked"] = 0
+            detail["ranked_cells"] = 0
+            detail["message"] = (
+                "SERP_API_KEY is missing. Map ranks stay unavailable and are not invented. "
+                "Add your SerpApi key in backend/.env as SERP_API_KEY, then check again."
+            )
+            return detail
+
+        points = await self.repo.list_map_points(project_id)
+        semaphore = asyncio.Semaphore(3)
+
+        async def check_point(point: dict[str, Any]) -> tuple[dict[str, Any], int | None, str]:
+            async with semaphore:
+                try:
+                    payload = await search_google_maps(
+                        selected,
+                        latitude=float(point["latitude"]),
+                        longitude=float(point["longitude"]),
+                    )
+                except (SerpApiError, ValueError, TypeError):
+                    return point, None, "unavailable"
+            if payload.get("status") != "available":
+                return point, None, "unavailable"
+            match = find_maps_ranking(
+                payload.get("local_results") or [],
+                domain=domain,
+                business_name=business_name,
+            )
+            if match and match.get("position"):
+                return point, int(match["position"]), "ranked"
+            return point, None, "not_in_top_results"
+
+        outcomes = await asyncio.gather(*[check_point(point) for point in points])
+        stored = []
+        for point, position, status in outcomes:
+            stored.append(
+                await self.repo.add_map_result(
+                    project_id=project_id,
+                    grid_point_id=point["id"],
+                    keyword=selected,
+                    position=position,
+                    position_status=status,
+                    source="serpapi_google_maps",
+                )
+            )
+        detail = await self.map_detail(project_id, user_id, keyword=selected)
+        ranked = sum(1 for cell in detail["cells"] if cell.get("position") is not None)
+        missing = sum(1 for cell in detail["cells"] if cell.get("position_status") == "not_in_top_results")
+        unavailable = sum(1 for cell in detail["cells"] if cell.get("position_status") == "unavailable")
+        detail["ranking_status"] = "observed" if ranked else "unavailable"
+        detail["checked"] = len(stored)
+        detail["ranked_cells"] = ranked
+        detail["results"] = stored
+        detail["message"] = (
+            f"Checked {len(stored)} Google Maps points for {selected}. "
+            f"Found a rank in {ranked} cells. "
+            f"{missing} cells did not show this business in the returned Maps results. "
+            f"{unavailable} cells stayed unavailable."
+        )
+        return detail
 
     async def gsc_status(self, user_id: str) -> dict[str, Any]:
         return {
@@ -1455,16 +1590,82 @@ class KeywordResearchService:
         return reports
 
     async def ga_import_status(self, site_id: str) -> dict[str, Any]:
+        from modules.module_01_keyword_research.shared_services.google_analytics import (
+            ga_configured,
+            ga_missing_fields,
+            summarize_ga_rows,
+        )
+
         rows = await self.repo.list_ga_rows(site_id)
+        summary = summarize_ga_rows(rows)
+        if rows:
+            status = "imported"
+            detail = "Google Analytics rows are stored separately from first-party events."
+        elif ga_configured():
+            status = "connected"
+            detail = "Google Analytics is configured. Fetch live GA4 reports to load measured sessions and users."
+        else:
+            missing = ga_missing_fields()
+            status = "disconnected"
+            detail = (
+                "Google Analytics import is unavailable until an authorized integration is connected. "
+                + ("Missing: " + ", ".join(missing) + "." if missing else "")
+            )
         return {
-            "status": "imported" if rows else "disconnected",
-            "detail": (
-                "Imported Google Analytics rows are stored separately from first-party events."
-                if rows
-                else "Google Analytics import is unavailable until an authorized integration is connected."
-            ),
+            "status": status,
+            "detail": detail.strip(),
             "rows": rows,
+            "totals": summary["totals"],
+            "breakdowns": summary["breakdowns"],
             "source": "google_analytics",
+            "configured": ga_configured(),
+        }
+
+    async def refresh_ga_metrics(
+        self,
+        site_id: str,
+        user_id: str,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> dict[str, Any]:
+        from modules.module_01_keyword_research.shared_services.google_analytics import (
+            GoogleAnalyticsApiError,
+            fetch_ga_dashboard_rows,
+            ga_configured,
+        )
+
+        site = await self.repo.get_analytics_site(site_id)
+        if not site or str(site.get("user_id")) != str(user_id):
+            raise Module01Error("Analytics site not found")
+        if not ga_configured():
+            status = await self.ga_import_status(site_id)
+            return {
+                "status": "unavailable",
+                "imported": 0,
+                "rows": status["rows"],
+                "message": status["detail"],
+                "separated_from": "first_party",
+            }
+        try:
+            payload = await fetch_ga_dashboard_rows(start=start, end=end)
+        except GoogleAnalyticsApiError as exc:
+            raise Module01Error(str(exc)) from exc
+        stored = await self.repo.replace_ga_rows(
+            site_id,
+            "google_analytics_api",
+            payload.get("rows") or [],
+        )
+        summary = await self.ga_import_status(site_id)
+        return {
+            "status": payload.get("status") or "available",
+            "imported": len(stored),
+            "property_id": payload.get("property_id"),
+            "date_range": payload.get("date_range"),
+            "rows": stored,
+            "totals": summary["totals"],
+            "breakdowns": summary["breakdowns"],
+            "message": payload.get("message"),
+            "separated_from": "first_party",
         }
 
     async def import_ga_rows(self, site_id: str, user_id: str, rows: list[dict[str, Any]], source: str) -> dict[str, Any]:
@@ -1815,17 +2016,38 @@ class KeywordResearchService:
                 unique.append(url)
         return unique[:10]
 
-    async def ranking_urls_for_domain(self, user_id: str | None, domain: str) -> dict[str, dict[str, Any]]:
-        lookup: dict[str, dict[str, Any]] = {}
+    async def ranking_urls_for_domain(
+        self, user_id: str | None, domain: str
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        lookup: dict[tuple[str, str], dict[str, Any]] = {}
         if not user_id:
             return lookup
         for project in await self.repo.list_rank_projects(user_id):
-            if project.get("domain") != domain:
+            project_domain = str(project.get("domain") or "")
+            if not domain_matches(project_domain, domain) and not domain_matches(domain, project_domain):
                 continue
+            keywords = {
+                str(item["id"]): item
+                for item in await self.repo.list_tracked_keywords(project["id"])
+            }
+            placeholders: dict[tuple[str, str], dict[str, Any]] = {}
             for row in await self.repo.list_rankings(project["id"]):
-                url = row.get("ranking_url")
-                if url and url not in lookup and row.get("domain") == domain:
-                    lookup[url] = row
+                row_domain = str(row.get("domain") or "")
+                if not domain_matches(row_domain, domain) and not domain_matches(domain, row_domain):
+                    continue
+                url = canonical_ranking_url(row.get("ranking_url"))
+                keyword = normalize_keyword(
+                    (keywords.get(str(row.get("tracked_keyword_id"))) or {}).get("normalized_keyword")
+                )
+                if not url or not keyword:
+                    continue
+                key = (url, keyword)
+                if row.get("source") == "ranking_source_unavailable" or row.get("position_status") == "unavailable":
+                    placeholders.setdefault(key, row)
+                    continue
+                lookup.setdefault(key, row)
+            for key, row in placeholders.items():
+                lookup.setdefault(key, row)
         return lookup
 
     async def import_ai_mentions(self, user_id: str, rows: list[dict[str, Any]], source: str) -> dict[str, Any]:
@@ -1853,6 +2075,43 @@ class KeywordResearchService:
             "disclaimer": "AI mentions are stored separately from Google ranking positions.",
         }
 
+    async def check_ai_mention(
+        self,
+        user_id: str | None,
+        prompt: str,
+        brand: str | None = None,
+        domain: str | None = None,
+    ) -> dict[str, Any]:
+        await self.ensure_ready()
+        text = (prompt or "").strip()
+        if not text:
+            raise Module01Error("Prompt is required")
+        try:
+            result = await check_ai_answer(text, brand=brand, domain=domain)
+        except GeminiApiError as exc:
+            raise Module01Error(str(exc)) from exc
+        if result.get("status") != "available":
+            return result
+        stored = await self.repo.add_ai_mention(
+            user_id=user_id,
+            platform=result.get("provider") or "gemini",
+            prompt=text,
+            mention_type=result["mention_type"],
+            brand=(brand or "").strip() or None,
+            cited_url=result.get("cited_url"),
+            competitor=result.get("competitor"),
+            citation={
+                "answer": result.get("answer"),
+                "snippet": result.get("snippet"),
+                "model": result.get("model"),
+                "sources": result.get("sources") or [],
+                "citation_status": result.get("citation_status"),
+                "grounding_note": result.get("grounding_note"),
+            },
+            source=result.get("provider") or "gemini",
+        )
+        return {**result, "mention": stored}
+
     async def ai_visibility(self, user_id: str) -> dict[str, Any]:
         mentions = await self.repo.list_ai_mentions(user_id)
         by_date: dict[str, int] = defaultdict(int)
@@ -1862,7 +2121,7 @@ class KeywordResearchService:
             day = str(item.get("tracked_at") or "")[:10] or "unknown"
             by_date[day] += 1
             platforms[str(item.get("platform") or "unknown")] += 1
-            if str(item.get("mention_type") or "").lower() in {"brand", "citation"} or item.get("brand"):
+            if str(item.get("mention_type") or "").lower() in {"brand", "citation"}:
                 brand_mentions += 1
         dates = sorted(day for day in by_date if day != "unknown")
         comparison = None

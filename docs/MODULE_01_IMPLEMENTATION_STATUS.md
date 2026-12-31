@@ -32,13 +32,13 @@ Public API paths were preserved:
 
 | ID | Feature | Implemented | Tested | Verified | Missing / blocked |
 |---|---|---|---|---|---|
-| AH-I03 | Keywords Explorer | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Crawler now has 159 stored pages. Search volume, CPC, clicks, traffic potential, and SERP stay unavailable until a measured source exists. Device-specific demand metrics are unavailable. |
+| AH-I03 | Keywords Explorer | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Volume and CPC fill from Google Ads Keyword Planner when the developer token, customer ID, and OAuth credentials are set. Clicks, traffic potential, and SERP stay unavailable without their own sources. Device-specific demand metrics are unavailable. |
 | AH-I04 | Rank Tracker | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Tracker workflow is complete. New live Google checks are blocked because `SERP_API_KEY` is empty. Stored earlier checks can still display. |
 | AH-I09 | GSC Insights | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live GSC OAuth blocked. CTR and hidden-query math work on supplied/imported rows. |
 | AH-I09 | Web Analytics | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | First-party events work independently of GA. Live GA import blocked. |
 | SE-M01 | Personal Keyword Difficulty | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live Intel run measured topical, ranking, internal-link, and backlink signals. Ranking strength still depends on a stored Rank Tracker check for that domain and keyword. |
-| SE-M02 | Cannibalization Report | Partial | Isolated fixtures + live API/UI | Browser, API, and tests | API/UI/review flow works. Live detection is unreliable: `rust-lang.org` produced 64 high cases from shared brand titles and footer headings. |
-| SE-M07 | Map Rank Tracker | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live Maps rankings blocked. Missing cells stay `unavailable`. |
+| SE-M02 | Cannibalization Report | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Crawl follows same-domain links and keeps the requested path. Detection ignores shared brand titles, repeated storefront title templates, footer headings, and leftover site tokens. Live `rust-lang.org` / `intel.com` / `apple.com` return 0 cases. `python.org` returns the Windows/macOS/Android/iOS release pages for `python releases`. Live `https://www.mi.com/us/` indexed 21 pages and returned the overlapping TV Stick product pages. Competing-URL ranks stay unavailable until Rank Tracker has a matching stored ranking URL. |
+| SE-M07 | Map Rank Tracker | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live Maps checks use SerpAPI Google Maps when `SERP_API_KEY` is set. Current key is empty, so cells stay `unavailable`. |
 | SE-I03 | Keyword Research / Strategy | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Volume/CPC filters now run in the backend. Live keywords currently have NULL volume/CPC, so min volume/CPC filters return an empty set unless NULL-as-zero is selected. |
 | SE-I04 | Position Tracking / AI visibility | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | AI monitoring provider blocked. Mentions stay separate from Google rankings. |
 
@@ -50,6 +50,7 @@ Do not treat isolated fixture results as live Google, GSC, GA, Maps, or AI measu
 - Keywords Explorer now returns stored search volume and CPC when those values exist, and `null` / `unavailable` when they do not.
 - Recalculating internal keyword difficulty no longer wipes previously stored volume or CPC.
 - SE-I03 Magic Tool and keyword list filters now apply minimum/maximum search volume, minimum/maximum CPC, minimum/maximum keyword difficulty, search intent, and market in the backend.
+- Cannibalization now ignores shared brand title suffixes, repeated footer headings, leftover site/brand tokens, and weak character-only title overlap. `www` and non-`www` domains share one report. Rank lookup matches Rank Tracker domains and ranking URLs across www variants. Re-analyze dismisses cases that are no longer detected.
 - A NULL volume or CPC is excluded from numeric filters unless `treat_null_as_zero=true`.
 - The Keywords Explorer UI now sends those filter controls to the backend.
 - Imported GSC property totals are persisted so hidden/anonymized query gaps remain available on later reports. Migration: `database/migrations/007_module_01_gsc_totals.sql`.
@@ -118,19 +119,20 @@ No tests were skipped or removed to hide the Playwright failure. That failure wa
 - `sap.com` discovery returned the honest no-crawler-data message.
 - Rank Tracker created a mobile project, stored a pending keyword, and a live check reported unavailable positions.
 - GSC Insights showed disconnected status and calculated CTR 2% from 20 clicks / 1000 impressions.
-- Web Analytics recorded a first-party page view while GA import remained disconnected.
+- Web Analytics recorded a first-party page view. Live GA4 fetch is wired and stays disconnected until GA credentials are present.
 - Personal KD listed missing signals for a domain with no indexed pages.
 - Cannibalization reported that no indexed pages were found and did not start a crawl.
+- After the detection fix, live analyze of `rust-lang.org` returned 0 open cases. `python.org` returned 1 open case for platform release pages. Crawl of `https://www.mi.com/us/` indexed 21 pages; analyze returned the overlapping Mi TV Stick and Xiaomi TV Stick 4K pages. Shared `Xiaomi United States` storefront titles are ignored. Review/dismiss still work. Rank positions stay unavailable without a stored Rank Tracker ranking URL.
 - Map Rank Tracker opened a 5x5 grid with radius 3 km and unavailable cells.
 - Keyword Strategy Builder loaded saved lists and strategies.
-- AI Search Visibility reported unavailable status and kept mentions separate from Google rankings.
+- AI Search Visibility runs live checks from Gemini when search grounding is available, otherwise from Google AI Mode / AI Overview citations via SerpAPI. Mentions stay separate from Google rankings.
 
 ## Blocked external integrations
 
 - Google Search Console OAuth
-- Google Analytics import
+- Google Analytics import (live GA4 fetch is wired; credentials are not in `.env` yet)
 - Google SERP / ranking provider (`SERP_API_KEY` empty on 2026-12-30)
-- Google Maps ranking provider
+- Google Maps ranking provider (same `SERP_API_KEY`; live fetch is wired and waits for the key)
 - AI search monitoring provider
 
 These adapters report `disconnected` or `unavailable` and never invent data.

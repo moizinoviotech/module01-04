@@ -19,3 +19,7 @@ class MapProjectRequest(BaseModel):
 class MapImportRequest(BaseModel):
     source: str
     rows: list[dict[str, Any]]
+
+
+class MapCheckRequest(BaseModel):
+    keyword: str | None = None

@@ -6,9 +6,13 @@ import pytest
 from modules.module_01_keyword_research.shared_services.serpapi import (
     choose_canonical_location,
     find_domain_ranking,
+    find_maps_ranking,
+    maps_ll,
+    normalize_maps_local_results,
     normalize_serp_payload,
     resolve_search_location,
     search_google,
+    search_google_maps,
 )
 
 
@@ -208,3 +212,71 @@ async def test_unsupported_city_falls_back_to_country(monkeypatch):
     assert fallback["location"] == "United States"
     assert "maimi" in (fallback["warning"] or "")
     assert fallback["resolved"] is False
+
+
+MAPS_PAYLOAD = {
+    "local_results": [
+        {
+            "position": 1,
+            "title": "Joe's Pizza Broadway",
+            "website": "http://joespizzanyc.com/",
+            "address": "1435 Broadway, New York, NY 10018",
+        },
+        {
+            "position": 2,
+            "title": "Little Italy Pizza",
+            "website": "https://www.littleitalypizza.com/",
+            "address": "2 E 33rd St, New York, NY 10016",
+        },
+    ]
+}
+
+
+@pytest.mark.asyncio
+async def test_google_maps_search_without_key_stays_unavailable(monkeypatch):
+    monkeypatch.setenv("SERP_API_KEY", "")
+    monkeypatch.setenv("SERPAPI_API_KEY", "")
+    monkeypatch.setenv("MAPS_RANK_API_KEY", "")
+    payload = await search_google_maps(
+        "pizza",
+        latitude=40.7455096,
+        longitude=-74.0083012,
+    )
+    assert payload["status"] == "unavailable"
+    assert payload["local_results"] == []
+    assert payload["ll"] == maps_ll(40.7455096, -74.0083012)
+    assert "engine=google_maps" in payload["request_preview"]
+    assert "api_key" not in payload["request_preview"]
+
+
+@pytest.mark.asyncio
+async def test_google_maps_search_uses_serpapi_engine(monkeypatch):
+    monkeypatch.setenv("SERP_API_KEY", "test-key")
+    monkeypatch.setenv("SERP_PROVIDER", "serpapi")
+    captured = {}
+
+    async def fake_fetch(params):
+        captured.update(params)
+        return MAPS_PAYLOAD
+
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.serpapi.fetch_serpapi",
+        fake_fetch,
+    )
+    payload = await search_google_maps(
+        "pizza",
+        latitude=40.7455096,
+        longitude=-74.0083012,
+    )
+    assert captured["engine"] == "google_maps"
+    assert captured["q"] == "pizza"
+    assert captured["type"] == "search"
+    assert captured["ll"] == "@40.7455096,-74.0083012,15.1z"
+    assert captured["api_key"] == "test-key"
+    assert payload["status"] == "available"
+    assert payload["local_results"][1]["position"] == 2
+    match = find_maps_ranking(payload["local_results"], domain="www.littleitalypizza.com")
+    assert match["position"] == 2
+    assert find_maps_ranking(payload["local_results"], domain="coffee.example") is None
+    named = find_maps_ranking(normalize_maps_local_results(MAPS_PAYLOAD), business_name="Joe's Pizza Broadway")
+    assert named["position"] == 1

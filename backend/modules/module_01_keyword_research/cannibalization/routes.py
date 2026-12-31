@@ -7,8 +7,15 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from modules.module_01_keyword_research.cannibalization.schemas import CannibalReviewRequest, DomainRequest
-from modules.module_01_keyword_research.keywords_explorer.crawler_integration.keyword_fetch import crawl_seed_urls
-from modules.module_01_keyword_research.keywords_explorer.text_utils import normalize_domain
+from modules.module_01_keyword_research.keywords_explorer.crawler_integration.keyword_fetch import (
+    crawl_domain_pages as crawl_module_domain_pages,
+)
+from modules.module_01_keyword_research.cannibalization.analysis import canonical_report_domain
+from modules.module_01_keyword_research.keywords_explorer.text_utils import (
+    domain_matches,
+    normalize_domain,
+    parse_domain_input,
+)
 from modules.module_01_keyword_research.shared_services.auth import require_user
 from modules.module_01_keyword_research.shared_services.errors import http_error
 from modules.module_01_keyword_research.shared_services.repository import ModuleRepositoryError, get_module_repository
@@ -28,7 +35,16 @@ async def run_cannibalization(payload: DomainRequest, user: dict[str, Any] = Dep
 @router.get("")
 async def list_cannibalization(domain: str | None = None, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     repo = get_module_repository()
-    cases = await repo.list_cannibal_cases(domain, str(user["id"]))
+    requested = canonical_report_domain(normalize_domain(domain) or domain or "") if domain else None
+    cases = await repo.list_cannibal_cases(None, str(user["id"]))
+    if requested:
+        cases = [
+            case
+            for case in cases
+            if canonical_report_domain(str(case.get("domain") or "")) == requested
+            or domain_matches(str(case.get("domain") or ""), requested)
+            or domain_matches(requested, str(case.get("domain") or ""))
+        ]
     details = await repo.list_cannibal_details([str(case["id"]) for case in cases])
     detailed = [
         {
@@ -68,11 +84,14 @@ class CrawlDomainRequest(BaseModel):
 @router.post("/crawl")
 async def crawl_domain_pages(payload: CrawlDomainRequest, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     """Bounded Module 01 local crawl to index pages before cannibalization analysis."""
-    normalized = normalize_domain(payload.domain)
-    if not normalized:
+    parsed = parse_domain_input(payload.domain)
+    if not parsed:
         raise HTTPException(status_code=400, detail="Invalid domain")
     urls = [item.strip() for item in payload.urls if item and item.strip()][:5]
-    if not urls:
-        urls = [f"https://{normalized}"]
-    result = await crawl_seed_urls(urls)
-    return {**result, "domain": normalized}
+    result = await crawl_module_domain_pages(
+        str(parsed["hostname"]),
+        urls,
+        path=str(parsed.get("path") or ""),
+        start_url=str(parsed.get("start_url") or ""),
+    )
+    return {**result, "domain": canonical_report_domain(str(parsed["hostname"]))}

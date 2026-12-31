@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel
 
 from modules.module_01_keyword_research.keywords_explorer.repository import KeywordRepositoryError
 from modules.module_01_keyword_research.keywords_explorer.schemas import (
@@ -154,6 +155,22 @@ async def refresh_saved_keywords(
             language=language,
         )
     except KeywordRepositoryError as exc:
+        raise _http_error(exc) from exc
+
+
+class VolumeRefreshRequest(BaseModel):
+    keyword_ids: list[str] | None = None
+    limit: int = 100
+
+
+@module_router.post("/metrics/refresh")
+async def refresh_volume_metrics(payload: VolumeRefreshRequest) -> dict[str, Any]:
+    try:
+        return await get_keywords_explorer_service().refresh_volume_metrics(
+            payload.keyword_ids,
+            limit=payload.limit,
+        )
+    except (KeywordsExplorerError, KeywordRepositoryError) as exc:
         raise _http_error(exc) from exc
 
 

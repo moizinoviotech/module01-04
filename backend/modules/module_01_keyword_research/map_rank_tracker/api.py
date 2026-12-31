@@ -5,7 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends
 
-from modules.module_01_keyword_research.map_rank_tracker.schemas import MapImportRequest, MapProjectRequest
+from modules.module_01_keyword_research.map_rank_tracker.schemas import MapCheckRequest, MapImportRequest, MapProjectRequest
 from modules.module_01_keyword_research.shared_services.auth import require_user
 from modules.module_01_keyword_research.shared_services.errors import http_error
 from modules.module_01_keyword_research.shared_services.repository import ModuleRepositoryError, get_module_repository
@@ -40,6 +40,20 @@ async def get_map_project(
             project_id, str(user["id"]), keyword=keyword, tracked_on=tracked_on
         )
     except Module01Error as exc:
+        raise http_error(exc) from exc
+
+
+@router.post("/projects/{project_id}/check")
+async def check_map_rankings(
+    project_id: str,
+    payload: MapCheckRequest | None = None,
+    user: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    try:
+        return await get_keyword_research_service().check_map_rankings(
+            project_id, str(user["id"]), keyword=(payload.keyword if payload else None)
+        )
+    except (Module01Error, ModuleRepositoryError, ValueError) as exc:
         raise http_error(exc) from exc
 
 

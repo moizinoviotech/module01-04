@@ -58,6 +58,21 @@ async def analytics_dashboard(
         raise http_error(exc) from exc
 
 
+@router.post("/sites/{site_id}/ga-refresh")
+async def refresh_ga_metrics(
+    site_id: str,
+    start: str | None = None,
+    end: str | None = None,
+    user: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    try:
+        return await get_keyword_research_service().refresh_ga_metrics(
+            site_id, str(user["id"]), start=start, end=end
+        )
+    except Module01Error as exc:
+        raise http_error(exc) from exc
+
+
 @router.post("/sites/{site_id}/ga-import")
 async def import_ga_rows(
     site_id: str,

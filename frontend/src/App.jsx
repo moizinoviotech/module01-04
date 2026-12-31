@@ -198,7 +198,7 @@ export default function App() {
               {error && <p className="kr-error">{error}</p>}
               {integrations && (
                 <p className="kr-muted">
-                  External sources: GSC {integrations.providers.google_search_console.status}, GA {integrations.providers.google_analytics.status}, SERP {integrations.providers.serp_rankings.status}, Maps {integrations.providers.google_maps_rankings.status}, AI {integrations.providers.ai_search_monitoring.status}. Unavailable metrics stay empty.
+                  External sources: GSC {integrations.providers.google_search_console.status}, GA {integrations.providers.google_analytics.status}, SERP {integrations.providers.serp_rankings.status}, Maps {integrations.providers.google_maps_rankings.status}, Keyword Planner {integrations.providers.google_keyword_planner.status}, AI {integrations.providers.ai_search_monitoring.status}. Unavailable metrics stay empty.
                 </p>
               )}
             </div>
@@ -286,7 +286,8 @@ function filterAndSortRows(rows, filters) {
   return present.concat(missing)
 }
 
-const Explorer = memo(function Explorer() {
+const Explorer = memo(function Explorer({ integrations }) {
+  const plannerConnected = integrations?.providers?.google_keyword_planner?.status === 'connected'
   const [domain, setDomain] = useState('')
   const [seed, setSeed] = useState('')
   const [market, setMarket] = useState('default')
@@ -403,6 +404,28 @@ const Explorer = memo(function Explorer() {
       setLoading(false)
     }
   }
+
+  const [fetchingVolume, setFetchingVolume] = useState(false)
+  async function fetchVolume() {
+    setFetchingVolume(true)
+    setError('')
+    try {
+      const data = await api('/api/module-01/keywords/metrics/refresh', {
+        method: 'POST',
+        body: JSON.stringify({ limit: 100 }),
+      })
+      await loadSaved(0)
+      setMessage(data.message || data.disclaimer || '')
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setFetchingVolume(false)
+    }
+  }
+  useEffect(() => {
+    if (!plannerConnected) return
+    fetchVolume()
+  }, [plannerConnected])
 
   async function discoverDomain(event) {
     event.preventDefault()
@@ -610,6 +633,7 @@ const Explorer = memo(function Explorer() {
         </label>
         <button className="btn pri" type="submit">Discover from domain</button>
         <button className="btn" type="button" onClick={refreshSaved}>Refresh saved keywords</button>
+        <button className="btn" type="button" onClick={fetchVolume} disabled={fetchingVolume}>{fetchingVolume ? 'Fetching volume/CPC…' : 'Fetch volume & CPC (Google Ads)'}</button>
       </form>
       <form className="kr-row" onSubmit={discoverSeed}>
         <input value={seed} onChange={(e) => setSeed(e.target.value)} placeholder="Seed keyword" />
@@ -669,7 +693,9 @@ const Explorer = memo(function Explorer() {
       )}
       <div className="kr-banner">
         <strong>How to read this table:</strong> Intent and Internal KD are calculated from indexed crawler content.
-        Volume, CPC, Clicks, Traffic potential and SERP stay as <b>—</b> until an authorized keyword-metrics / SERP source is connected. Parent topic appears after clustering.
+        {plannerConnected
+          ? 'Volume and CPC come from Google Ads Keyword Planner. Clicks, traffic potential, and SERP stay as — until those sources are connected. Parent topic appears after clustering.'
+          : 'Volume, CPC, Clicks, Traffic potential and SERP stay as — until an authorized keyword-metrics / SERP source is connected. Keyword Planner needs the Google Ads developer token, customer ID, and OAuth credentials in backend/.env. Parent topic appears after clustering.'}
       </div>
       <Status loading={loading} error={error} empty={!rows.length ? (message || 'No keywords yet. Discover a domain or seed. Discovery uses existing crawler data only.') : ''}>
         <div className="kr-table-wrap">
@@ -1555,7 +1581,8 @@ function Gsc() {
   )
 }
 
-function Analytics() {
+function Analytics({ integrations }) {
+  const gaConnected = integrations?.providers?.google_analytics?.status === 'connected'
   const [name, setName] = useState('My site')
   const [domain, setDomain] = useState('')
   const [site, setSite] = useState(null)
@@ -1566,6 +1593,7 @@ function Analytics() {
   const [start, setStart] = useState('')
   const [end, setEnd] = useState('')
   const [error, setError] = useState('')
+  const [fetchingGa, setFetchingGa] = useState(false)
 
   async function loadSites() {
     try {
@@ -1613,6 +1641,19 @@ function Analytics() {
     try { setDashboard(await api(`/api/module-01/analytics/sites/${target.id}/dashboard?${params}`)) }
     catch (err) { setError(err.message) }
   }
+  async function fetchGa(target = site) {
+    if (!target) { setError('Create or select a site first before fetching Google Analytics.'); return }
+    setFetchingGa(true)
+    setError('')
+    const params = new URLSearchParams()
+    if (start) params.set('start', start)
+    if (end) params.set('end', end)
+    try {
+      const result = await api(`/api/module-01/analytics/sites/${target.id}/ga-refresh?${params}`, { method: 'POST' })
+      if (result.status !== 'available') setError(result.message || 'Google Analytics data is unavailable.')
+      await loadDashboard(target)
+    } catch (err) { setError(err.message) } finally { setFetchingGa(false) }
+  }
   async function createFunnel(event) {
     event.preventDefault()
     if (!site) return
@@ -1625,6 +1666,9 @@ function Analytics() {
     } catch (err) { setError(err.message) }
   }
   useEffect(() => { loadSites() }, [])
+  useEffect(() => {
+    if (gaConnected && site) fetchGa(site)
+  }, [gaConnected, site?.id])
   return (
     <section className="kr-card">
       <h2>Web Analytics</h2>
@@ -1641,6 +1685,12 @@ function Analytics() {
         <input type="date" value={start} onChange={(e) => setStart(e.target.value)} />
         <input type="date" value={end} onChange={(e) => setEnd(e.target.value)} />
         <button className="btn" type="button" onClick={() => loadDashboard()}>Apply date range</button>
+        <button className="btn pri" type="button" onClick={() => fetchGa()} disabled={!site || fetchingGa}>{fetchingGa ? 'Fetching GA…' : 'Fetch live Google Analytics'}</button>
+      </div>
+      <div className="kr-banner">
+        {gaConnected
+          ? 'Google Analytics is connected. Live GA4 reports stay separate from first-party events.'
+          : (integrations?.providers?.google_analytics?.detail || 'Google Analytics is disconnected. Add GA credentials in backend/.env. A single API key cannot read GA4 reports.')}
       </div>
       {sites.map((item) => (
         <button key={item.id} className="btn" type="button" onClick={() => { setSite(item); loadDashboard(item) }}>{item.domain}</button>
@@ -1682,6 +1732,26 @@ function Analytics() {
           <h4>Custom events</h4><KvList data={dashboard.custom_events} />
           <p>Funnels: {(dashboard.funnels || []).map((item) => `${item.name}: ${item.steps.map((step) => `${step.step}=${step.sessions}`).join(' → ')}`).join(' | ') || 'none'}</p>
           <div className="kr-banner">GA import: {dashboard.ga_import.status}. {dashboard.ga_import.detail}</div>
+          {dashboard.ga_import?.totals && Object.keys(dashboard.ga_import.totals).length > 0 && (
+            <div className="kr-metrics">
+              <Metric label="GA users" value={dashboard.ga_import.totals.activeUsers} />
+              <Metric label="GA sessions" value={dashboard.ga_import.totals.sessions} />
+              <Metric label="GA page views" value={dashboard.ga_import.totals.screenPageViews} />
+              <Metric label="GA conversions" value={dashboard.ga_import.totals.keyEvents ?? dashboard.ga_import.totals.conversions} />
+            </div>
+          )}
+          {dashboard.ga_import?.breakdowns?.sessionDefaultChannelGroup && (
+            <><h4>GA channels</h4><KvList data={dashboard.ga_import.breakdowns.sessionDefaultChannelGroup} /></>
+          )}
+          {dashboard.ga_import?.breakdowns?.landingPage && (
+            <><h4>GA landing pages</h4><KvList data={dashboard.ga_import.breakdowns.landingPage} /></>
+          )}
+          {dashboard.ga_import?.breakdowns?.deviceCategory && (
+            <><h4>GA devices</h4><KvList data={dashboard.ga_import.breakdowns.deviceCategory} /></>
+          )}
+          {dashboard.ga_import?.breakdowns?.country && (
+            <><h4>GA countries</h4><KvList data={dashboard.ga_import.breakdowns.country} /></>
+          )}
         </>
       )}
     </section>
@@ -1783,16 +1853,33 @@ function PersonalKd() {
   )
 }
 
+function cannibalDomainKey(value) {
+  const raw = String(value || '').trim().toLowerCase()
+  if (!raw) return ''
+  try {
+    const host = raw.includes('://') ? new URL(raw).hostname : raw.split('/')[0]
+    return host.replace(/^www\./, '')
+  } catch {
+    return raw.replace(/^www\./, '')
+  }
+}
+
 function Cannibal() {
   const [domain, setDomain] = useState('')
   const [crawlUrls, setCrawlUrls] = useState('')
   const [cases, setCases] = useState([])
+  const [indexedUrls, setIndexedUrls] = useState([])
   const [message, setMessage] = useState('')
   const [crawlMessage, setCrawlMessage] = useState('')
   const [error, setError] = useState('')
+  const [crawling, setCrawling] = useState(false)
+  const [analyzing, setAnalyzing] = useState(false)
+  const loadSeq = useRef(0)
   async function loadCases(filterDomain) {
+    const seq = ++loadSeq.current
     const query = filterDomain ? `?domain=${encodeURIComponent(filterDomain)}` : ''
     const data = await api(`/api/module-01/cannibalization${query}`)
+    if (seq !== loadSeq.current) return
     setCases(data.cases || [])
   }
   useEffect(() => {
@@ -1800,7 +1887,7 @@ function Cannibal() {
   }, [])
   async function crawlPages(event) {
     event.preventDefault()
-    setError(''); setCrawlMessage('')
+    setError(''); setCrawlMessage(''); setMessage(''); setCrawling(true)
     try {
       const urls = crawlUrls.split(/[\n,]/).map((item) => item.trim()).filter(Boolean)
       const data = await api('/api/module-01/cannibalization/crawl', {
@@ -1808,16 +1895,25 @@ function Cannibal() {
         body: JSON.stringify({ domain, urls }),
       })
       setCrawlMessage(data.message || '')
+      setIndexedUrls(data.indexed_urls || [])
     } catch (err) { setError(err.message) }
+    finally { setCrawling(false) }
   }
   async function run(event) {
     event.preventDefault()
+    setAnalyzing(true)
     try {
       const data = await api('/api/module-01/cannibalization/run', { method: 'POST', body: JSON.stringify({ domain }) })
-      setMessage(data.message || '')
+      setMessage(data.message || (
+        data.status === 'ok'
+          ? `Found ${data.count || 0} cannibalization case(s) for ${data.domain}. Shared brand titles and footer headings are ignored.`
+          : ''
+      ))
+      setIndexedUrls(data.indexed_urls || [])
       setError('')
-      await loadCases(domain)
+      await loadCases(data.domain || domain)
     } catch (err) { setError(err.message) }
+    finally { setAnalyzing(false) }
   }
   async function review(id, review_status) {
     await api(`/api/module-01/cannibalization/${id}`, { method: 'PATCH', body: JSON.stringify({ review_status, notes: 'Reviewed in UI' }) })
@@ -1825,33 +1921,51 @@ function Cannibal() {
   }
   const severityRank = { high: 0, medium: 1, low: 2 }
   const statusRank = { open: 0, reviewed: 1, dismissed: 2 }
-  const sorted = [...cases].sort(
+  const domainKey = cannibalDomainKey(domain)
+  const visibleCases = cases.filter((item) => {
+    if (item.review_status === 'dismissed') return false
+    if (!domainKey) return true
+    return cannibalDomainKey(item.domain) === domainKey
+  })
+  const visibleIndexedUrls = indexedUrls.filter((url) => !domainKey || cannibalDomainKey(url) === domainKey)
+  const sorted = [...visibleCases].sort(
     (a, b) =>
       (statusRank[a.review_status] ?? 3) - (statusRank[b.review_status] ?? 3)
       || (severityRank[a.severity] ?? 3) - (severityRank[b.severity] ?? 3)
       || (b.similarity || 0) - (a.similarity || 0)
   )
-  const openCases = cases.filter((item) => item.review_status === 'open')
+  const openCases = visibleCases.filter((item) => item.review_status === 'open')
   const summary = {
     high: openCases.filter((item) => item.severity === 'high').length,
     medium: openCases.filter((item) => item.severity === 'medium').length,
     low: openCases.filter((item) => item.severity === 'low').length,
-    reviewed: cases.filter((item) => item.review_status === 'reviewed').length,
+    reviewed: visibleCases.filter((item) => item.review_status === 'reviewed').length,
     dismissed: cases.filter((item) => item.review_status === 'dismissed').length,
   }
   return (
     <section className="kr-card">
       <h2>Cannibalization Report</h2>
+      <p className="kr-muted">Enter a website, save its pages, then check those saved pages. The report needs at least 2 saved pages to compare URLs.</p>
       <form className="kr-row" onSubmit={run}>
-        <input value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="Domain" />
-        <button className="btn pri" type="submit">Analyze indexed pages</button>
+        <input
+          value={domain}
+          onChange={(e) => {
+            setDomain(e.target.value)
+            setCrawlMessage('')
+            setMessage('')
+            setIndexedUrls([])
+            setError('')
+          }}
+          placeholder="Website, for example https://www.sap.com/"
+        />
+        <button className="btn pri" type="submit" disabled={crawling || analyzing}>{analyzing ? 'Checking saved pages…' : 'Check saved pages'}</button>
       </form>
       <form className="kr-row" onSubmit={crawlPages}>
-        <textarea className="kr-textarea" rows="2" style={{ width: '100%' }} value={crawlUrls} onChange={(e) => setCrawlUrls(e.target.value)} placeholder="Optional: comma/newline-separated page URLs on this domain (max 5)" />
-        <button className="btn" type="submit">Crawl domain pages first</button>
+        <textarea className="kr-textarea" rows="2" style={{ width: '100%' }} value={crawlUrls} onChange={(e) => setCrawlUrls(e.target.value)} placeholder="Optional: paste 1 to 5 page URLs from this website" />
+        <button className="btn" type="submit" disabled={crawling || analyzing}>{crawling ? 'Saving pages… this can take a few minutes' : 'Save pages from this website'}</button>
       </form>
-      {crawlMessage && <div className="kr-banner">{crawlMessage}</div>}
-      {message && <div className="kr-banner">{message}</div>}
+      {crawlMessage && <div className={`kr-banner${/needs at least 2|Could not save/.test(crawlMessage) ? ' warn' : ' ok'}`}>{crawlMessage}</div>}
+      {message && <div className={`kr-banner${/needs at least 2|No pages are saved/.test(message) ? ' warn' : ''}`}>{message}</div>}
       {error && <p className="kr-error">{error}</p>}
       {cases.length > 0 && (
         <div className="kr-banner">
@@ -1861,7 +1975,13 @@ function Cannibal() {
           {domain && <>{' · '}filtered to {domain}</>}
         </div>
       )}
-      {!cases.length && <p className="kr-muted">No cannibalization cases loaded. Shared keywords alone are not treated as cannibalization.</p>}
+      {!visibleCases.length && <p className="kr-muted">No competing pages to show yet. A shared keyword alone is not treated as cannibalization.</p>}
+      {visibleIndexedUrls.length > 0 && (
+        <div>
+          <p className="kr-muted">Saved pages for this website:</p>
+          <ul>{visibleIndexedUrls.map((url) => <li key={url}>{url}</li>)}</ul>
+        </div>
+      )}
       {sorted.map((item) => (
         <div key={item.id} className="kr-card">
           <strong>{item.keyword}</strong> · {item.domain} · {item.severity} · {item.review_status}
@@ -1886,6 +2006,7 @@ function MapRank() {
     radius_km: 3,
     grid_size: 5,
     domain: '',
+    business_name: '',
     location_label: 'New York',
   })
   const [project, setProject] = useState(null)
@@ -1894,6 +2015,8 @@ function MapRank() {
   const [dateB, setDateB] = useState('')
   const [comparison, setComparison] = useState(null)
   const [error, setError] = useState('')
+  const [checkMessage, setCheckMessage] = useState('')
+  const [checking, setChecking] = useState(false)
   async function loadProjects() {
     try { setProjects((await api('/api/module-01/map-rank/projects')).items || []) } catch (err) { setError(err.message) }
   }
@@ -1908,13 +2031,31 @@ function MapRank() {
         }),
       })
       setProject(await api(`/api/module-01/map-rank/projects/${created.id}`))
+      setCheckMessage(created.message || '')
       await loadProjects()
     } catch (err) { setError(err.message) }
   }
   async function openProject(id, keyword) {
     const params = new URLSearchParams()
     if (keyword) params.set('keyword', keyword)
+    setCheckMessage('')
     setProject(await api(`/api/module-01/map-rank/projects/${id}?${params}`))
+  }
+  async function checkRankings() {
+    if (!project) return
+    setError(''); setCheckMessage(''); setChecking(true)
+    try {
+      const checked = await api(`/api/module-01/map-rank/projects/${project.id}/check`, {
+        method: 'POST',
+        body: JSON.stringify({ keyword: project.keyword }),
+      })
+      setProject(checked)
+      setCheckMessage(checked.message || `Checked ${checked.checked || 0} map points.`)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setChecking(false)
+    }
   }
   async function compare(event) {
     event.preventDefault()
@@ -1933,6 +2074,7 @@ function MapRank() {
         <input value={form.keyword} onChange={(e) => setForm({ ...form, keyword: e.target.value })} placeholder="Local keyword" required />
         <input value={form.extraKeywords} onChange={(e) => setForm({ ...form, extraKeywords: e.target.value })} placeholder="More keywords" />
         <input value={form.domain} onChange={(e) => setForm({ ...form, domain: e.target.value })} placeholder="Business domain" />
+        <input value={form.business_name} onChange={(e) => setForm({ ...form, business_name: e.target.value })} placeholder="Business name" />
         <input value={form.location_label} onChange={(e) => setForm({ ...form, location_label: e.target.value })} placeholder="Location" />
         <input type="number" step="0.0001" value={form.latitude} onChange={(e) => setForm({ ...form, latitude: Number(e.target.value) })} />
         <input type="number" step="0.0001" value={form.longitude} onChange={(e) => setForm({ ...form, longitude: Number(e.target.value) })} />
@@ -1952,7 +2094,11 @@ function MapRank() {
             {(project.keywords || []).map((item) => (
               <button key={item} className="btn" type="button" onClick={() => openProject(project.id, item)}>{item}</button>
             ))}
+            <button className="btn pri" type="button" onClick={checkRankings} disabled={checking}>
+              {checking ? 'Checking Google Maps…' : 'Check map rankings'}
+            </button>
           </div>
+          {checkMessage && <p className="kr-muted">{checkMessage}</p>}
           <form className="kr-row" onSubmit={compare}>
             <input type="date" value={dateA} onChange={(e) => setDateA(e.target.value)} />
             <input type="date" value={dateB} onChange={(e) => setDateB(e.target.value)} />
@@ -2434,9 +2580,29 @@ function Strategy() {
 function AiVisibility() {
   const [data, setData] = useState(null)
   const [error, setError] = useState('')
+  const [checkForm, setCheckForm] = useState({ prompt: '', brand: '', domain: '' })
+  const [checkResult, setCheckResult] = useState(null)
+  const [checking, setChecking] = useState(false)
   useEffect(() => {
     api('/api/module-01/ai-visibility').then(setData).catch((err) => setError(err.message))
   }, [])
+  async function runCheck(event) {
+    event.preventDefault()
+    setChecking(true)
+    setError('')
+    try {
+      const result = await api('/api/module-01/ai-visibility/check', {
+        method: 'POST',
+        body: JSON.stringify({
+          prompt: checkForm.prompt,
+          brand: checkForm.brand || undefined,
+          domain: checkForm.domain || undefined,
+        }),
+      })
+      setCheckResult(result)
+      setData(await api('/api/module-01/ai-visibility'))
+    } catch (err) { setError(err.message) } finally { setChecking(false) }
+  }
   return (
     <section className="kr-card">
       <h2>AI Search Visibility</h2>
@@ -2445,8 +2611,39 @@ function AiVisibility() {
         <>
           <div className="kr-banner">{data.disclaimer}</div>
           <p>Status: {data.status}</p>
+          <h3>Check AI answer</h3>
+          <form className="kr-row" onSubmit={runCheck}>
+            <input value={checkForm.prompt} onChange={(e) => setCheckForm({ ...checkForm, prompt: e.target.value })} placeholder="Prompt, e.g. best espresso machine for home" />
+            <input value={checkForm.brand} onChange={(e) => setCheckForm({ ...checkForm, brand: e.target.value })} placeholder="Brand name (optional)" />
+            <input value={checkForm.domain} onChange={(e) => setCheckForm({ ...checkForm, domain: e.target.value })} placeholder="Domain (optional)" />
+            <button className="btn pri" type="submit" disabled={checking || !checkForm.prompt.trim()}>{checking ? 'Checking…' : 'Check'}</button>
+          </form>
+          {checkResult && (
+            <div className="kr-banner">
+              {checkResult.status !== 'available' ? (
+                <span>{checkResult.message || 'AI answer unavailable.'}</span>
+              ) : (
+                <>
+                  <strong>Mention: {checkResult.mentioned ? checkResult.mention_type : 'none'}</strong>
+                  {checkResult.cited_url && <>{' · '}Cited: {checkResult.cited_url}</>}
+                  {checkResult.competitor && <>{' · '}Competitors cited: {checkResult.competitor}</>}
+                  {' · '}Source: {checkResult.provider || 'unavailable'}
+                  {checkResult.model && <>{' · '}Model: {checkResult.model}</>}
+                  {' · '}Citations: {checkResult.citation_status || (checkResult.sources?.length ? 'available' : 'unavailable')}
+                  {checkResult.message && <p className="kr-muted" style={{ margin: '8px 0 0' }}>{checkResult.message}</p>}
+                  {checkResult.grounding_note && <p className="kr-muted" style={{ margin: '8px 0 0' }}>{checkResult.grounding_note}</p>}
+                  <pre style={{ whiteSpace: 'pre-wrap', maxHeight: 320, overflowY: 'auto', margin: '8px 0 0', fontFamily: 'inherit' }}>{checkResult.answer}</pre>
+                  {checkResult.sources?.length > 0 && (
+                    <p className="kr-muted" style={{ margin: '8px 0 0' }}>Sources: {checkResult.sources.map((item) => item.url).filter(Boolean).join(' · ')}</p>
+                  )}
+                </>
+              )}
+            </div>
+          )}
           <p>Mentions: {data.mention_count ?? data.mentions.length}. Brand mentions: {data.brand_mentions ?? 'unavailable'}.</p>
-          {data.comparison && <p>Change vs {data.comparison.previous_date}: {data.comparison.change} mentions.</p>}
+          {data.history?.length > 0 && (
+            <p>History: {data.history.map((item) => `${item.date}: ${item.mentions}`).join(' · ')}</p>
+          )}
           {!data.mentions.length && <p className="kr-muted">No AI mentions stored. This metric is separate from Google rankings.</p>}
           <ImportForm
             label="Import AI answer mentions"
@@ -2461,7 +2658,15 @@ function AiVisibility() {
               {data.mentions.map((item) => (
                 <tr key={item.id}>
                   <td>{item.platform}</td>
-                  <td>{item.prompt}</td>
+                  <td>
+                    {item.prompt}
+                    {item.citation?.answer && (
+                      <details>
+                        <summary>Answer</summary>
+                        <pre style={{ whiteSpace: 'pre-wrap', maxHeight: 180, overflowY: 'auto', margin: '6px 0 0', fontFamily: 'inherit' }}>{item.citation.answer}</pre>
+                      </details>
+                    )}
+                  </td>
                   <td>{item.mention_type}</td>
                   <td>{item.brand || '—'}</td>
                   <td>{item.cited_url || '—'}</td>

@@ -126,9 +126,10 @@ POST /api/module-01/analytics/sites/{id}/collect
 GET  /api/module-01/analytics/sites/{id}/dashboard
 POST /api/module-01/analytics/sites/{id}/funnels
 POST /api/module-01/analytics/sites/{id}/ga-import
+POST /api/module-01/analytics/sites/{id}/ga-refresh
 ```
 
-First-party events, Search Console rows, and Google Analytics imports stay in separate stores. Dashboard reads require the site owner. Event collection accepts first-party beacons for an existing site id.
+First-party events, Search Console rows, and Google Analytics imports stay in separate stores. Dashboard reads require the site owner. Event collection accepts first-party beacons for an existing site id. `POST .../ga-refresh` calls the GA4 Data API when OAuth or a service account is configured, stores measured users/sessions/page views, and never invents analytics numbers. A single API key cannot read private GA4 property reports.
 
 ### Personal Keyword Difficulty
 
@@ -147,7 +148,7 @@ GET   /api/module-01/cannibalization
 PATCH /api/module-01/cannibalization/{case_id}
 ```
 
-A shared keyword alone is not treated as cannibalization. Cases require overlapping title, heading, or content evidence. Review, notes, and dismiss are supported. Pages are never modified automatically.
+A shared keyword alone is not treated as cannibalization. Cases require overlapping distinctive titles or headings after shared brand suffixes, repeated title templates, and repeated footer headings are ignored. `www` and non-`www` domains are stored as the same report domain. `POST /api/module-01/cannibalization/crawl` keeps the requested path and follows a bounded set of same-domain links. Analyze reports how many indexed pages were used and needs at least 2 pages. Review, notes, and dismiss are supported. Re-analyze dismisses cases that are no longer detected. Pages are never modified automatically. Competing-URL ranks stay unavailable unless Rank Tracker already stored a matching ranking URL.
 
 ### Map Rank Tracker
 
@@ -155,20 +156,32 @@ A shared keyword alone is not treated as cannibalization. Cases require overlapp
 POST /api/module-01/map-rank/projects
 GET  /api/module-01/map-rank/projects
 GET  /api/module-01/map-rank/projects/{id}
+POST /api/module-01/map-rank/projects/{id}/check
 POST /api/module-01/map-rank/projects/{id}/import
 GET  /api/module-01/map-rank/projects/{id}/compare
 ```
 
-Grid coordinates, selected radius, and tracking dates are stored with each cell. Missing rankings stay `unavailable`. They are not filled with invented positions.
+Grid coordinates, selected radius, and tracking dates are stored with each cell. `POST /check` calls SerpAPI `engine=google_maps` with `q`, `ll=@lat,lng,15.1z`, and `type=search`, then matches the tracked domain or business name in `local_results`. Missing rankings stay `unavailable`. They are not filled with invented positions. `SERP_API_KEY` is required for live checks.
 
 ### AI Search Visibility
 
 ```http
 GET  /api/module-01/ai-visibility
 POST /api/module-01/ai-visibility/import
+POST /api/module-01/ai-visibility/check
 ```
 
 AI mentions are stored separately from Google ranking positions and are never combined into the same ranking metric.
+
+The check endpoint runs a live lookup when Gemini and/or SerpAPI is configured. It first asks Gemini with Google Search grounding, measures brand/domain mentions from the returned answer and cited URLs, and stores the result. If Gemini search grounding is unavailable, it fetches a live Google AI Mode or AI Overview answer through SerpAPI and measures citations from those references. Without either source it returns `unavailable` and stores nothing.
+
+### Keyword volume / CPC (Google Ads)
+
+```http
+POST /api/module-01/keywords/metrics/refresh
+```
+
+Fetches measured search volume and CPC from the Google Ads Keyword Planner `generateKeywordIdeas` API for saved keywords that do not have volume yet (or for an explicit `keyword_ids` list). Requires `GOOGLE_ADS_DEVELOPER_TOKEN`, `GOOGLE_ADS_CLIENT_ID`, `GOOGLE_ADS_CLIENT_SECRET`, `GOOGLE_ADS_REFRESH_TOKEN`, and `GOOGLE_ADS_CUSTOMER_ID`. A single Google API key is not enough. Without credentials it returns `unavailable` and changes nothing. Optional: `GOOGLE_ADS_GEO_TARGET` (default `geoTargetConstants/2840`), `GOOGLE_ADS_LANGUAGE` (default `languageConstants/1000`), `GOOGLE_ADS_API_VERSION` (default `v26`). Keywords Explorer also fills missing volume/CPC on list and discovery when Keyword Planner is connected.
 
 ### Database
 

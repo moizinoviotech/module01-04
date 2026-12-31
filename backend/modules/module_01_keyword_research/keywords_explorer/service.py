@@ -33,6 +33,13 @@ from modules.module_01_keyword_research.keywords_explorer.repository import (
     get_keyword_repository,
 )
 from modules.module_01_keyword_research.keywords_explorer.search_intent import classify_intent
+from modules.module_01_keyword_research.shared_services.google_ads import (
+    GoogleAdsApiError,
+    google_ads_configured,
+    google_ads_missing_fields,
+    index_keyword_metrics,
+    keyword_metrics_lookup,
+)
 from modules.module_01_keyword_research.keywords_explorer.text_utils import (
     normalize_domain,
     normalize_keyword,
@@ -478,7 +485,7 @@ class KeywordsExplorerService:
             for item in saved
             if matches_metric_filters(item, metric_filters) and (not intent or item.get("intent") == intent)
         ]
-        ranked = sort_keyword_rows(filtered, sort)[:limit]
+        ranked = await self._enrich_keyword_metrics(sort_keyword_rows(filtered, sort)[:limit])
         internal_urls = []
         seen_urls: set[str] = set()
         page_urls = {str(page.get("url") or "") for page in pages}
@@ -618,11 +625,12 @@ class KeywordsExplorerService:
                 message = _domain_diagnostic_message(parsed, domain_inspection)
                 if crawl_info:
                     message = f"{message} {crawl_info.get('message') or ''}".strip()
+                seed_row = (await self._enrich_keyword_metrics([seed_row]))[0]
                 payload = {
                     "status": "no_crawler_data",
                     "seed": normalized,
                     "domain": hostname,
-                    "seed_keyword": seed_record,
+                    "seed_keyword": seed_row,
                     "crawler_data_available": False,
                     "crawler_inspection": domain_inspection,
                     "pages_indexed": len(all_pages),
@@ -717,11 +725,12 @@ class KeywordsExplorerService:
             if crawl_info:
                 message = f"{message} {crawl_info.get('message') or ''}".strip()
             seed_row = {**seed_record, "source_kind": "user_seed", "relevance_score": 100}
+            seed_row = (await self._enrich_keyword_metrics([seed_row]))[0]
             payload = {
                 "status": "no_crawler_data",
                 "seed": normalized,
                 "domain": domain,
-                "seed_keyword": seed_record,
+                "seed_keyword": seed_row,
                 "crawler_data_available": False,
                 "crawler_inspection": domain_inspection,
                 "pages_indexed": indexed,
@@ -808,7 +817,10 @@ class KeywordsExplorerService:
                     "source_kind": "crawler_extracted",
                 }
             )
-        discovered_keywords = saved_suggestions or [{**seed_record, "source_kind": "user_seed", "relevance_score": 100}]
+        discovered_keywords = await self._enrich_keyword_metrics(
+            saved_suggestions or [{**seed_record, "source_kind": "user_seed", "relevance_score": 100}]
+        )
+        saved_suggestions = discovered_keywords if saved_suggestions else saved_suggestions
         message = None
         if not saved_suggestions:
             message = (
@@ -935,7 +947,7 @@ class KeywordsExplorerService:
         public_rows = sort_keyword_rows([_public_keyword(row) for row in rows], sort)
         limit = int(filters.get("limit") or 50)
         offset = int(filters.get("offset") or 0)
-        page = public_rows[offset : offset + limit]
+        page = await self._enrich_keyword_metrics(public_rows[offset : offset + limit])
         return {
             "items": page,
             "total": total,
@@ -1026,6 +1038,130 @@ class KeywordsExplorerService:
             ),
         }
 
+    async def refresh_volume_metrics(
+        self,
+        keyword_ids: list[str] | None = None,
+        *,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        await self._ensure_ready()
+        if not google_ads_configured():
+            return {
+                "status": "unavailable",
+                "provider": "google_ads",
+                "count": 0,
+                "items": [],
+                "message": (
+                    "Google Ads credentials are missing. Search volume and CPC stay "
+                    "unavailable and are not invented. "
+                    f"Add {', '.join(google_ads_missing_fields())} in backend/.env."
+                ),
+                "disclaimer": METRIC_DISCLAIMER,
+            }
+        if keyword_ids:
+            records = []
+            for keyword_id in keyword_ids:
+                record = await self.repo.get_keyword(keyword_id)
+                if record:
+                    records.append(record)
+        else:
+            rows = await self.repo.list_all_keywords(DEFAULT_MARKET, DEFAULT_LANGUAGE)
+            records = [row for row in rows if row.get("search_volume") is None][:limit]
+        if not records:
+            return {
+                "status": "ok",
+                "provider": "google_ads",
+                "count": 0,
+                "items": [],
+                "message": "No keywords need volume metrics.",
+                "disclaimer": METRIC_DISCLAIMER,
+            }
+        try:
+            lookup = await keyword_metrics_lookup([record["keyword"] for record in records])
+        except GoogleAdsApiError as exc:
+            raise KeywordsExplorerError(str(exc)) from exc
+        if lookup.get("status") != "available":
+            raise KeywordsExplorerError(lookup.get("message") or "Google Ads lookup failed")
+        by_normalized = index_keyword_metrics(lookup["items"])
+        refreshed: list[dict[str, Any]] = []
+        for record in records:
+            item = by_normalized.get(normalize_keyword(record["keyword"]))
+            if not item or (item.get("search_volume") is None and item.get("cpc") is None):
+                continue
+            await self.repo.upsert_volume_metrics(
+                record["id"],
+                search_volume=item.get("search_volume"),
+                cpc=item.get("cpc"),
+                volume_status="available",
+                cpc_status="available" if item.get("cpc") is not None else "unavailable",
+            )
+            merged = {
+                **record,
+                "search_volume": item.get("search_volume"),
+                "cpc": item.get("cpc"),
+                "volume_status": "available",
+                "cpc_status": "available" if item.get("cpc") is not None else "unavailable",
+            }
+            if hasattr(self.repo, "hydrate_keyword"):
+                hydrated = await self.repo.hydrate_keyword(record["id"])
+                if hydrated:
+                    merged = hydrated
+            refreshed.append(_public_keyword(merged))
+        return {
+            "status": "ok",
+            "provider": "google_ads",
+            "count": len(refreshed),
+            "items": refreshed,
+            "message": f"Fetched measured volume/CPC for {len(refreshed)} keywords from Google Ads Keyword Planner.",
+            "disclaimer": (
+                "Search volume and CPC are measured by Google Ads Keyword Planner. "
+                "They are not internal estimates."
+            ),
+        }
+
+    async def _enrich_keyword_metrics(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Fill missing volume/CPC from Keyword Planner when Google Ads is configured."""
+        if not rows or not google_ads_configured():
+            return rows
+        missing = [
+            row for row in rows
+            if row.get("id") and stored_metric(row, "search_volume") is None
+        ][:100]
+        if not missing:
+            return rows
+        try:
+            lookup = await keyword_metrics_lookup([str(row.get("keyword") or "") for row in missing])
+        except GoogleAdsApiError:
+            return rows
+        if lookup.get("status") != "available":
+            return rows
+        by_normalized = index_keyword_metrics(lookup.get("items") or [])
+        updated: dict[str, dict[str, Any]] = {}
+        for row in missing:
+            item = by_normalized.get(normalize_keyword(str(row.get("keyword") or "")))
+            if not item or (item.get("search_volume") is None and item.get("cpc") is None):
+                continue
+            await self.repo.upsert_volume_metrics(
+                row["id"],
+                search_volume=item.get("search_volume"),
+                cpc=item.get("cpc"),
+                volume_status="available",
+                cpc_status="available" if item.get("cpc") is not None else "unavailable",
+            )
+            merged = {
+                **row,
+                "search_volume": item.get("search_volume"),
+                "cpc": item.get("cpc"),
+                "volume_status": "available",
+                "cpc_status": "available" if item.get("cpc") is not None else "unavailable",
+            }
+            if hasattr(self.repo, "hydrate_keyword"):
+                hydrated = await self.repo.hydrate_keyword(row["id"])
+                if hydrated:
+                    merged = {**merged, **_public_keyword(hydrated)}
+            updated[str(row["id"])] = merged
+        return [updated.get(str(row.get("id")), row) for row in rows]
+
     async def get_keyword(self, keyword_id: str) -> dict[str, Any] | None:
         await self._ensure_ready()
         match = None
@@ -1038,7 +1174,8 @@ class KeywordsExplorerService:
             match = {**record, "sources": await self.repo.list_sources(keyword_id)}
         public = _public_keyword(match)
         public["source_pages"] = public.get("sources") or []
-        return public
+        enriched = await self._enrich_keyword_metrics([public])
+        return enriched[0]
 
     async def related(self, keyword_id: str, limit: int = 20) -> dict[str, Any] | None:
         detail = await self.get_keyword(keyword_id)
