@@ -22,7 +22,7 @@ Users, projects, domains, URLs, pages, links, crawl queue, and related crawler t
 
 ## Migrations (`database/migrations/`)
 
-Incremental patches `001`–`012` (crawler, Module 01 RLS/indexes, Module 02 DR/UR, unlinked mentions, gap, risk/outreach).
+Incremental patches `001`–`016` (crawler, Module 01 RLS/indexes, Module 02 DR/UR, unlinked mentions, gap, risk/outreach, Module 03 bot request log, SEO patches, IndexNow, official crawler IP-range cache).
 
 ## Conventions
 

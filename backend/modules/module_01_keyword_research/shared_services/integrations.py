@@ -21,6 +21,7 @@ from modules.module_01_keyword_research.shared_services.google_search_console im
     gsc_missing_fields,
 )
 from modules.module_01_keyword_research.shared_services.serpapi import maps_configured, serpapi_configured
+from shared.tavily import tavily_enabled
 
 
 def integration_status() -> dict[str, Any]:
@@ -59,6 +60,10 @@ def integration_status() -> dict[str, Any]:
         "ai_search_monitoring": {
             "connected": ai_source_configured() or serpapi_configured(),
             "required_env": ["AI_SEARCH_PROVIDER", "AI_SEARCH_API_KEY"],
+        },
+        "tavily_web_search": {
+            "connected": tavily_enabled(),
+            "required_env": ["TAVILY_API_KEY"],
         },
     }
     for name, payload in providers.items():
@@ -173,6 +178,22 @@ def integration_status() -> dict[str, Any]:
                 "Keyword Difficulty. Rank Tracker, cannibalization, and Map Rank Tracker "
                 "use DataForSEO SERP/Maps when SerpAPI is not connected. Google Ads Keywords "
                 "Data stays unused unless DATAFORSEO_USE_GOOGLE_ADS_KEYWORDS is set."
+            )
+            continue
+        if name == "tavily_web_search" and payload["connected"]:
+            payload["status"] = "connected"
+            payload["detail"] = (
+                "Tavily is on as a temporary experiment. It seeds extra URLs into the local crawler "
+                "for Module 01 domain/keyword crawls and Module 02 mention search. "
+                "It is not Google ranking, volume, CPC, or Ahrefs DR/UR."
+            )
+            continue
+        if name == "tavily_web_search":
+            payload["status"] = "disconnected"
+            payload["connected"] = False
+            payload["detail"] = (
+                "Tavily is off. Add TAVILY_API_KEY in backend/.env (and TAVILY_ENABLED=true) "
+                "to compare crawl/search speed. This helper will not ship to production."
             )
             continue
         if name == "dataforseo_keyword_volume":

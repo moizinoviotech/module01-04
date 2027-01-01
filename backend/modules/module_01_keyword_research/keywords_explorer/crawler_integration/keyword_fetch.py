@@ -149,9 +149,17 @@ async def find_keyword_urls(keyword: str, *, limit: int = MAX_KEYWORD_URLS) -> l
     query = (keyword or "").strip()
     if not query:
         return []
+    from shared.tavily import tavily_enabled, tavily_search
+
+    urls: list[str] = []
+    if tavily_enabled():
+        payload = await tavily_search(query, max_results=limit)
+        urls = _collect_urls(list(payload.get("urls") or []), limit=limit)
+        if len(urls) >= limit:
+            return urls
     async with httpx.AsyncClient(timeout=SEARCH_TIMEOUT_SECONDS, follow_redirects=True, headers=SEARCH_HEADERS) as client:
         candidates = await _duckduckgo_html_urls(client, query)
-        urls = _collect_urls(candidates, limit=limit)
+        urls = _collect_urls(urls + candidates, limit=limit)
         if len(urls) < limit:
             urls = _collect_urls(urls + await _bing_html_urls(client, query), limit=limit)
         if len(urls) < limit:
@@ -626,9 +634,22 @@ async def crawl_domain_pages(
     seeds = [url for url in (urls or []) if url]
     if not seeds:
         seeds = [start_url or str((parsed or {}).get("start_url") or f"https://{hostname}")]
+    crawler_started = time.monotonic()
     first = await crawl_seed_urls(seeds, wait_seconds=wait_seconds)
+    crawler_ms = round((time.monotonic() - crawler_started) * 1000, 1)
     indexed = list(first.get("indexed_urls") or [])
     remaining = max(0, CRAWL_MAX_URLS - len(first.get("seeds") or seeds))
+    tavily_info = None
+    from shared.tavily import compare_timing, tavily_crawl, tavily_enabled
+
+    if tavily_enabled() and seeds:
+        tavily_info = await tavily_crawl(str(seeds[0]))
+        extra = [
+            url
+            for url in (tavily_info.get("urls") or [])
+            if url and url not in indexed and url_matches_domain(url, hostname)
+        ]
+        tavily_info = {**tavily_info, "seeded_urls": extra[:remaining]}
     follow = await _discover_domain_follow_urls(
         hostname,
         path=path or str((parsed or {}).get("path") or ""),
@@ -636,6 +657,9 @@ async def crawl_domain_pages(
         limit=remaining,
     )
     second: dict[str, Any] = {"started": False, "seeds": [], "indexed_urls": [], "results": []}
+    extra_seeds = list((tavily_info or {}).get("seeded_urls") or [])
+    follow = extra_seeds + [url for url in follow if url not in extra_seeds]
+    follow = follow[:remaining]
     if follow:
         second = await crawl_seed_urls(follow, wait_seconds=wait_seconds)
         indexed.extend(url for url in (second.get("indexed_urls") or []) if url not in indexed)
@@ -656,6 +680,12 @@ async def crawl_domain_pages(
         attempted=attempted,
         failed=failed,
     )
+    compare = compare_timing(crawler_ms=crawler_ms, tavily_ms=(tavily_info or {}).get("ms"))
+    if tavily_info and tavily_info.get("ms") is not None:
+        message = (
+            f"{message} Tavily crawl {tavily_info.get('ms')} ms vs local crawler {crawler_ms} ms"
+            + (f" ({compare.get('faster')} faster)." if compare.get("faster") else ".")
+        )
     return {
         "started": True,
         "domain": hostname,
@@ -668,13 +698,20 @@ async def crawl_domain_pages(
         "results": results,
         "message": message,
         "crawler": "module_01_local",
+        "tavily": tavily_info,
+        "performance": compare,
     }
 
 
 async def crawl_for_keyword(keyword: str, *, domain_url: str | None = None) -> dict[str, Any]:
     """Find URLs for a missing keyword or domain and crawl them with Module 01 crawler."""
-    urls = [domain_url] if domain_url else await find_keyword_urls(keyword)
+    if domain_url:
+        result = await crawl_domain_pages(keyword, urls=[domain_url], start_url=domain_url)
+        result["keyword"] = keyword
+        result["source"] = "domain"
+        return result
+    urls = await find_keyword_urls(keyword)
     result = await crawl_seed_urls([url for url in urls if url])
     result["keyword"] = keyword
-    result["source"] = "domain" if domain_url else "keyword_search"
+    result["source"] = "keyword_search"
     return result

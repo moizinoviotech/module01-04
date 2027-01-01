@@ -111,6 +111,17 @@ function Status({ loading, error, empty, children }) {
   return children
 }
 
+function tavilyPerfLine(block) {
+  const perf = block?.performance || block?.compare || block?.tavily?.compare || block
+  if (!perf || (perf.crawler_ms == null && perf.tavily_ms == null)) return ''
+  const parts = []
+  if (perf.crawler_ms != null) parts.push(`local ${perf.crawler_ms} ms`)
+  if (perf.tavily_ms != null) parts.push(`Tavily ${perf.tavily_ms} ms`)
+  if (perf.faster === 'tavily') parts.push('Tavily faster')
+  if (perf.faster === 'crawler') parts.push('local crawler faster')
+  return parts.join(' · ')
+}
+
 function Metric({ label, value }) {
   const missing = value === null || value === undefined || value === 'unavailable' || value === 'unavailable%'
   return (
@@ -121,8 +132,16 @@ function Metric({ label, value }) {
   )
 }
 
+const MODULE_03_VIEW_ALIASES = {
+  bots: 'bot-analytics',
+  patches: 'seo-patches',
+  toolbar: 'seo-toolbar',
+}
+
 function parseLocation() {
-  const next = window.location.hash.replace('#', '')
+  const raw = window.location.hash.replace('#', '')
+  const next = MODULE_03_VIEW_ALIASES[raw] || raw
+  if (MODULES.m3.views.some(([id]) => id === next)) return { moduleId: 'm3', view: next }
   if (MODULES.m2.views.some(([id]) => id === next)) return { moduleId: 'm2', view: next }
   if (MODULES.m1.views.some(([id]) => id === next)) return { moduleId: 'm1', view: next }
   return { moduleId: 'm1', view: 'explorer' }
@@ -222,7 +241,7 @@ export default function App() {
               {error && <p className="kr-error">{error}</p>}
               {integrations && (
                 <p className="kr-muted">
-                  External sources: GSC {integrations.providers.google_search_console.status}, GA {integrations.providers.google_analytics.status}, SERP {integrations.providers.serp_rankings.status}, Maps {integrations.providers.google_maps_rankings.status}, Keyword Planner {integrations.providers.google_keyword_planner.status}, DataForSEO {integrations.providers.dataforseo_keyword_volume?.status || 'disconnected'}, AI {integrations.providers.ai_search_monitoring.status}. Unavailable metrics stay empty.
+                  External sources: GSC {integrations.providers.google_search_console.status}, GA {integrations.providers.google_analytics.status}, SERP {integrations.providers.serp_rankings.status}, Maps {integrations.providers.google_maps_rankings.status}, Keyword Planner {integrations.providers.google_keyword_planner.status}, DataForSEO {integrations.providers.dataforseo_keyword_volume?.status || 'disconnected'}, AI {integrations.providers.ai_search_monitoring.status}, Tavily {integrations.providers.tavily_web_search?.status || 'disconnected'}. Unavailable metrics stay empty. Tavily is a temporary crawl/search experiment, not Google ranks.
                 </p>
               )}
             </div>
@@ -837,6 +856,7 @@ const Explorer = memo(function Explorer({ integrations }) {
           {diagnostics.pipeline?.length ? ` · Pipeline: ${diagnostics.pipeline.join(' → ')}` : ''}
           {diagnostics.verified ? ' · Verified against page content' : ''}
           {diagnostics.crawl?.message ? ` · ${diagnostics.crawl.message}` : ''}
+          {tavilyPerfLine(diagnostics.crawl) ? ` · Speed: ${tavilyPerfLine(diagnostics.crawl)}` : ''}
         </div>
       )}
       {discoveryBuckets && (
@@ -3273,6 +3293,12 @@ function CrawlerBacklinkReport({ profile, crawl, discovery, ahrefs }) {
   return (
     <>
       {crawl?.message && <p className="kr-banner">{crawl.message}</p>}
+      {tavilyPerfLine(crawl) && (
+        <p className="kr-muted">Tavily experiment (not production): {tavilyPerfLine(crawl)}. Extra URLs are fetched by the local crawler for real HTML links.</p>
+      )}
+      {tavilyPerfLine(found) && (
+        <p className="kr-muted">Mention search speed: {tavilyPerfLine(found)}.</p>
+      )}
       {crawl?.results?.length > 0 && crawl.pages_indexed === 0 && (
         <p className="kr-muted">
           {crawl.results.map((row) => `${row.url}: ${row.ok ? 'saved' : (row.reason || 'failed')}`).join(' · ')}
@@ -4072,6 +4098,7 @@ function BacklinkGap() {
               {report.harvest.harvested
                 ? `Crawled ${report.harvest.pages_indexed ?? 0} page(s) and stored ${report.harvest.stored_links ?? 0} link(s) before this recheck.`
                 : 'Used the existing crawler index (live crawl skipped in this environment).'}
+              {tavilyPerfLine(report.harvest) ? ` Tavily experiment: ${tavilyPerfLine(report.harvest)}.` : ''}
             </p>
           )}
           {summary && (
@@ -4276,6 +4303,9 @@ function AuthorityNetwork() {
         <>
           <p className="kr-banner">{result.disclaimer}</p>
           {result.crawl?.message && <p className="kr-muted">{result.crawl.message}</p>}
+          {tavilyPerfLine(result.crawl) && (
+            <p className="kr-muted">Tavily experiment: {tavilyPerfLine(result.crawl)}.</p>
+          )}
           <div className="kr-metrics">
             <RatingCard title="Crawler authority" rating={result.crawler_authority} />
             <RatingCard title="Internal site graph" rating={result.internal_graph_strength} />
@@ -4786,43 +4816,213 @@ function TechnicalSeoAudit() {
   )
 }
 
-function SeoToolbar() {
-  return (
-    <section className="kr-card">
-      <h2>SEO Toolbar &amp; Free Checkers</h2>
-      <p className="kr-muted">Quick checks for on-page SEO, keywords, SERP, backlinks, broken links, and authority.</p>
-      <div className="kr-row">
-        <input placeholder="Enter URL to inspect" />
-        <button className="btn pri" type="button">Run quick check</button>
-      </div>
-      <div className="kr-metrics">
-        <Metric label="Authority" value="unavailable" />
-        <Metric label="Backlinks" value="unavailable" />
-        <Metric label="Broken links" value="unavailable" />
-        <Metric label="Keyword signals" value="unavailable" />
-      </div>
-      <p className="kr-banner">Compare a toolbar result with the same URL in the audit. Flag differences in crawl time.</p>
-    </section>
-  )
-}
-
 function BotAnalytics() {
+  const [report, setReport] = useState(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [quick, setQuick] = useState({ ip: '', user_agent: '', url: '' })
+  const [rowsText, setRowsText] = useState('')
+  const [importSource, setImportSource] = useState('server_logs')
+  const [message, setMessage] = useState('')
+  async function loadReport() {
+    setReport(await api('/api/module-03/bot-analytics/report'))
+  }
+  useEffect(() => {
+    loadReport().catch(() => setReport(null))
+    const timer = setInterval(() => { loadReport().catch(() => {}) }, 8000)
+    return () => clearInterval(timer)
+  }, [])
+  async function ingestQuick(event) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    setMessage('')
+    try {
+      const result = await api('/api/module-03/bot-analytics/ingest', {
+        method: 'POST',
+        body: JSON.stringify({ rows: [{ ip: quick.ip, user_agent: quick.user_agent, url: quick.url }] }),
+      })
+      setMessage(`Stored 1 request — verified: ${result.verified}, unverified: ${result.unverified}, spoofed: ${result.spoofed || 0}`)
+      setQuick({ ip: '', user_agent: '', url: '' })
+      await loadReport()
+    } catch (err) { setError(err.message) } finally { setBusy(false) }
+  }
+  async function importRows(event) {
+    event.preventDefault()
+    setError('')
+    setMessage('')
+    try {
+      const text = rowsText.trim()
+      const payload = text.startsWith('[')
+        ? { source: importSource, rows: JSON.parse(text) }
+        : { source: importSource, rows: [], log_text: text }
+      if (payload.rows && !Array.isArray(payload.rows)) throw new Error('Rows must be a JSON array')
+      const result = await api('/api/module-03/bot-analytics/import', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+      setMessage(`Imported ${result.stored} request(s) — verified: ${result.verified}, unverified: ${result.unverified}, spoofed: ${result.spoofed || 0}`)
+      setRowsText('')
+      await loadReport()
+    } catch (err) { setError(err.message.startsWith('[') ? `Invalid JSON: ${err.message}` : err.message) }
+  }
+  const summary = report?.summary
   return (
     <section className="kr-card">
       <h2>Bot Analytics &amp; Spoofed Bots</h2>
-      <p className="kr-muted">Connected server/request data shows which bots visit, how often, and URL activity. Bot identity checks identify fake bot names.</p>
-      <div className="kr-metrics">
-        <Metric label="Known crawlers" value="unavailable" />
-        <Metric label="Unverified requests" value="unavailable" />
-        <Metric label="Spoofed suspects" value="unavailable" />
-      </div>
-      <div className="kr-table-wrap"><table className="kr-table"><thead><tr><th>Bot / request</th><th>Group</th><th>Visits</th><th>Last seen</th><th>Identity check</th></tr></thead>
-        <tbody>
-          <tr><td>Known search crawler</td><td>Verified</td><td>unavailable</td><td>unavailable</td><td><StatusPill value="ok" /></td></tr>
-          <tr><td>Unverified bot-name request</td><td>Unverified</td><td>unavailable</td><td>unavailable</td><td><StatusPill value="unavailable" /></td></tr>
-        </tbody>
-      </table></div>
-      <p className="kr-banner">Never trust a name alone. Show a known crawler and an unverified request in different groups.</p>
+      <p className="kr-muted">
+        Connected server/request data shows which search and AI bots visit your pages, how often,
+        and their URL activity. Identity uses reverse DNS, forward confirmation, and official IP ranges — a name alone is never trusted.
+      </p>
+      {report?.connected?.live_capture && (
+        <p className="kr-banner">Live capture is on. Requests that hit this server are stored and checked automatically.</p>
+      )}
+      <form className="kr-simple" onSubmit={ingestQuick}>
+        <label className="kr-field">
+          <span>IP</span>
+          <input value={quick.ip} onChange={(e) => setQuick({ ...quick, ip: e.target.value })} placeholder="66.249.66.1" />
+        </label>
+        <label className="kr-field">
+          <span>User-Agent</span>
+          <input value={quick.user_agent} onChange={(e) => setQuick({ ...quick, user_agent: e.target.value })} placeholder="Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)" />
+        </label>
+        <label className="kr-field">
+          <span>URL</span>
+          <input value={quick.url} onChange={(e) => setQuick({ ...quick, url: e.target.value })} placeholder="/pricing" />
+        </label>
+        <button className="btn pri" type="submit" disabled={busy || !quick.ip.trim()}>{busy ? 'Verifying…' : 'Add request'}</button>
+        <button className="btn" type="button" onClick={() => loadReport().catch((err) => setError(err.message))}>Refresh report</button>
+      </form>
+      {error && <p className="kr-error">{error}</p>}
+      {message && <p className="kr-banner ok">{message}</p>}
+      {report && (
+        <>
+          <p className="kr-banner">{report.disclaimer}</p>
+          {summary && (
+            <div className="kr-banner">
+              <strong>{summary.verified_requests} verified bot request{summary.verified_requests === 1 ? '' : 's'}</strong>
+              {' · '}{summary.verified_bots} known crawler{summary.verified_bots === 1 ? '' : 's'}
+              {summary.search_bots != null ? ` · ${summary.search_bots} search` : ''}
+              {summary.ai_bots != null ? ` · ${summary.ai_bots} AI` : ''}
+              {' · '}<strong>{summary.unverified_requests} unverified request{summary.unverified_requests === 1 ? '' : 's'}</strong>
+              {' · '}<strong>{summary.spoofed_requests || 0} spoofed request{(summary.spoofed_requests || 0) === 1 ? '' : 's'}</strong>
+              {' · '}{summary.unverified_groups} group{summary.unverified_groups === 1 ? '' : 's'} · total {report.total_requests}
+            </div>
+          )}
+          {!!(report.ip_ranges || []).length && (
+            <>
+              <h3>Official IP-range cache</h3>
+              <div className="kr-table-wrap">
+              <table className="kr-table">
+                <thead><tr><th>Provider</th><th>Crawler</th><th>Prefixes</th><th>Last refresh</th><th>Status</th><th>Source</th></tr></thead>
+                <tbody>
+                  {report.ip_ranges.map((item) => (
+                    <tr key={`${item.crawler_name}-${item.source_url}`}>
+                      <td>{item.provider}</td>
+                      <td>{item.crawler_name}</td>
+                      <td>{item.available ? item.prefix_count : '—'}</td>
+                      <td className="kr-muted">{item.refreshed_at ? String(item.refreshed_at).slice(0, 16).replace('T', ' ') : '—'}</td>
+                      <td className="kr-muted">{item.available ? (item.stale ? 'stale cache' : 'cached') : 'unavailable'}</td>
+                      <td className="kr-muted">{item.source_url}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              </div>
+            </>
+          )}
+          <h3>Verified known crawlers</h3>
+          {!report.verified_group.length && <p className="kr-muted">No verified bot visits yet. A bot appears here only when DNS or an official IP range confirms the claim.</p>}
+          {report.verified_group.length > 0 && (
+            <div className="kr-table-wrap">
+            <table className="kr-table">
+              <thead><tr><th>Bot</th><th>Provider</th><th>Kind</th><th>Visits</th><th>Unique URLs</th><th>IPs</th><th>Last seen</th><th>URL activity</th><th>Method</th><th>DNS evidence</th><th>IP-range evidence</th></tr></thead>
+              <tbody>
+                {report.verified_group.map((bot) => (
+                  <tr key={bot.bot}>
+                    <td><strong>{bot.bot}</strong></td>
+                    <td className="kr-muted">{bot.provider || '—'}</td>
+                    <td className="kr-muted">{bot.kind || '—'}</td>
+                    <td>{bot.visits}</td>
+                    <td>{bot.unique_urls}</td>
+                    <td>{bot.ips}</td>
+                    <td className="kr-muted">{bot.last_seen ? String(bot.last_seen).slice(0, 16).replace('T', ' ') : '—'}</td>
+                    <td className="kr-muted">{(bot.top_urls || []).slice(0, 4).join(', ') || '—'}</td>
+                    <td className="kr-muted">{(bot.evidence || []).map((item) => item.method || '—').filter((value, index, all) => all.indexOf(value) === index).join(', ') || '—'}</td>
+                    <td className="kr-muted">{(bot.evidence || []).map((item) => `${item.ip} → ${item.ptr || 'no PTR'} (${item.dns_status || 'dns'})`).join(' | ')}</td>
+                    <td className="kr-muted">{(bot.evidence || []).map((item) => `${item.ip_range_status || 'n/a'}${item.matched_cidr ? ` ${item.matched_cidr}` : ''}`).join(' | ')}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            </div>
+          )}
+          <h3>Unverified requests</h3>
+          {!report.unverified_group.length && <p className="kr-muted">No unverified requests.</p>}
+          {report.unverified_group.length > 0 && (
+            <div className="kr-table-wrap">
+            <table className="kr-table">
+              <thead><tr><th>Claims to be</th><th>Provider</th><th>Requests</th><th>Unique URLs</th><th>IPs</th><th>URL activity</th><th>Why unverified</th><th>DNS evidence</th><th>IP-range evidence</th><th>Sample user agent</th></tr></thead>
+              <tbody>
+                {report.unverified_group.map((group) => (
+                  <tr key={group.claimed_as}>
+                    <td><strong>{group.claimed_as}</strong></td>
+                    <td className="kr-muted">{group.provider || '—'}</td>
+                    <td>{group.visits}</td>
+                    <td>{group.unique_urls}</td>
+                    <td>{group.ips}</td>
+                    <td className="kr-muted">{(group.top_urls || []).slice(0, 4).join(', ') || '—'}</td>
+                    <td className="kr-muted">{(group.reasons || []).join(', ')}</td>
+                    <td className="kr-muted">{(group.evidence || []).map((item) => `${item.ip} → ${item.ptr || 'no PTR'} (${item.dns_status || 'dns'})`).join(' | ') || '—'}</td>
+                    <td className="kr-muted">{(group.evidence || []).map((item) => item.ip_range_status || 'n/a').join(', ') || '—'}</td>
+                    <td className="kr-muted">{group.sample_user_agent || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            </div>
+          )}
+          <h3>Spoofed requests</h3>
+          {!(report.spoofed_group || []).length && <p className="kr-muted">No spoofed requests. A claim is marked spoofed only when reverse DNS names a host outside the bot’s official domains.</p>}
+          {(report.spoofed_group || []).length > 0 && (
+            <div className="kr-table-wrap">
+            <table className="kr-table">
+              <thead><tr><th>Claims to be</th><th>Provider</th><th>Requests</th><th>Unique URLs</th><th>IPs</th><th>URL activity</th><th>Why spoofed</th><th>DNS evidence</th><th>IP-range evidence</th><th>Sample user agent</th></tr></thead>
+              <tbody>
+                {report.spoofed_group.map((group) => (
+                  <tr key={group.claimed_as}>
+                    <td><strong>{group.claimed_as}</strong></td>
+                    <td className="kr-muted">{group.provider || '—'}</td>
+                    <td>{group.visits}</td>
+                    <td>{group.unique_urls}</td>
+                    <td>{group.ips}</td>
+                    <td className="kr-muted">{(group.top_urls || []).slice(0, 4).join(', ') || '—'}</td>
+                    <td className="kr-muted">{(group.reasons || []).join(', ')}</td>
+                    <td className="kr-muted">{(group.evidence || []).map((item) => `${item.ip} → ${item.ptr || 'no PTR'} (${item.dns_status || 'dns'})`).join(' | ') || '—'}</td>
+                    <td className="kr-muted">{(group.evidence || []).map((item) => item.ip_range_status || 'n/a').join(', ') || '—'}</td>
+                    <td className="kr-muted">{group.sample_user_agent || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            </div>
+          )}
+          <details className="kr-details">
+            <summary>Import request logs (authorized sources only)</summary>
+            <form onSubmit={importRows}>
+              <div className="kr-row">
+                <select value={importSource} onChange={(e) => setImportSource(e.target.value)}>
+                  <option value="server_logs">Server logs</option>
+                  <option value="cdn_logs">CDN logs</option>
+                  <option value="authorized_import">Authorized import</option>
+                </select>
+              </div>
+              <textarea className="kr-textarea" rows="4" style={{ width: '100%' }} value={rowsText} onChange={(e) => setRowsText(e.target.value)} placeholder={'JSON rows or access-log lines:\n66.249.66.1 - - [01/Jan/2027:00:00:00 +0000] "GET /pricing HTTP/1.1" 200 123 "-" "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"'} />
+              <button className="btn" type="submit" disabled={!rowsText.trim()}>Import rows</button>
+            </form>
+          </details>
+        </>
+      )}
     </section>
   )
 }
@@ -4844,36 +5044,157 @@ function SensorSeoquake() {
   )
 }
 
-function IndexNowView() {
-  const [url, setUrl] = useState('')
-  return (
-    <section className="kr-card">
-      <h2>IndexNow</h2>
-      <p className="kr-muted">Notify participating search engines when a URL is added, updated, or removed. It does not guarantee indexing.</p>
-      <div className="kr-row">
-        <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://example.com/page" />
-        <button className="btn pri" type="button">Submit URL</button>
-      </div>
-      <div className="kr-table-wrap"><table className="kr-table"><thead><tr><th>URL</th><th>Action</th><th>Submission response</th><th>Observed indexing status</th></tr></thead>
-        <tbody><tr><td colSpan="4" className="kr-muted">No submissions yet. Record submission response separately from later observed indexing status.</td></tr></tbody>
-      </table></div>
-    </section>
-  )
-}
-
 function SeoPatches() {
+  const [domain, setDomain] = useState('')
+  const [statusFilter, setStatusFilter] = useState('')
+  const [list, setList] = useState(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [diff, setDiff] = useState(null)
+  const [manual, setManual] = useState({ page_url: '', field: 'title', current_value: '', proposed_value: '' })
+  const [message, setMessage] = useState('')
+  async function loadList(keepDiff) {
+    const params = new URLSearchParams()
+    if (statusFilter) params.set('status', statusFilter)
+    if (domain) params.set('domain', domain)
+    const data = await api(`/api/module-03/seo-patches?${params}`)
+    setList(data)
+    if (!keepDiff) setDiff(null)
+  }
+  useEffect(() => {
+    loadList().catch(() => setList(null))
+  }, [statusFilter])
+  async function suggest(event) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    setMessage('')
+    try {
+      const result = await api('/api/module-03/seo-patches/suggest', {
+        method: 'POST',
+        body: JSON.stringify({ domain: domain || undefined }),
+      })
+      setMessage(`Suggestions created: ${result.suggestions_created} · already open: ${result.open_already}`)
+      await loadList()
+    } catch (err) { setError(err.message) } finally { setBusy(false) }
+  }
+  async function createManual(event) {
+    event.preventDefault()
+    setError('')
+    try {
+      await api('/api/module-03/seo-patches', { method: 'POST', body: JSON.stringify(manual) })
+      setManual({ page_url: '', field: 'title', current_value: '', proposed_value: '' })
+      await loadList()
+    } catch (err) { setError(err.message) }
+  }
+  async function showDiff(patch) {
+    setError('')
+    try { setDiff(await api(`/api/module-03/seo-patches/${patch.id}/diff`)) }
+    catch (err) { setError(err.message) }
+  }
+  async function act(patch, action) {
+    setError('')
+    try {
+      await api(`/api/module-03/seo-patches/${patch.id}/${action}`, { method: 'PATCH', body: JSON.stringify({}) })
+      await loadList(true)
+      if (diff?.patch_id === patch.id) showDiff(patch)
+    } catch (err) { setError(err.message) }
+  }
+  const counts = list?.counts || {}
   return (
     <section className="kr-card">
       <h2>SEO Patches</h2>
-      <p className="kr-muted">Review suggested fixes (e.g. metadata changes), preview diff, get approval, and apply/rollback through a supported workflow.</p>
-      <div className="kr-table-wrap"><table className="kr-table"><thead><tr><th>Page</th><th>Suggested fix</th><th>Diff</th><th>Approval</th><th>Status</th></tr></thead>
-        <tbody><tr><td colSpan="5" className="kr-muted">No patches queued. Preview a metadata diff, obtain approval, and restore the prior version on rollback.</td></tr></tbody>
-      </table></div>
-      <div className="kr-row">
-        <button className="btn" type="button" disabled>Preview diff</button>
-        <button className="btn pri" type="button" disabled>Approve &amp; apply</button>
-        <button className="btn" type="button" disabled>Rollback</button>
-      </div>
+      <p className="kr-muted">
+        Review suggested metadata fixes, preview the diff, approve, apply through the workflow, and
+        roll back to the prior version when needed. Nothing is applied without approval.
+      </p>
+      <form className="kr-simple" onSubmit={suggest}>
+        <label className="kr-field">
+          <span>Domain (optional)</span>
+          <input value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="python.org" />
+        </label>
+        <button className="btn pri" type="submit" disabled={busy}>{busy ? 'Scanning…' : 'Suggest fixes from crawl'}</button>
+      </form>
+      {error && <p className="kr-error">{error}</p>}
+      {message && <p className="kr-banner ok">{message}</p>}
+      {list && (
+        <>
+          <p className="kr-banner">{list.disclaimer}</p>
+          <div className="kr-banner">
+            <strong>suggested {counts.suggested || 0}</strong>
+            {' · '}approved {counts.approved || 0}
+            {' · '}applied {counts.applied || 0}
+            {' · '}rolled back {counts.rolled_back || 0}
+            {' · '}rejected {counts.rejected || 0}
+          </div>
+          <div className="kr-row">
+            {[['', 'All'], ['suggested', 'Suggested'], ['approved', 'Approved'], ['applied', 'Applied'], ['rolled_back', 'Rolled back'], ['rejected', 'Rejected']].map(([id, label]) => (
+              <button key={id} className={`btn${statusFilter === id ? ' pri' : ''}`} type="button" onClick={() => setStatusFilter(id)}>{label}</button>
+            ))}
+          </div>
+          <details className="kr-details">
+            <summary>Create a patch manually</summary>
+            <form className="kr-row" onSubmit={createManual}>
+              <input value={manual.page_url} onChange={(e) => setManual({ ...manual, page_url: e.target.value })} placeholder="Page URL" />
+              <select value={manual.field} onChange={(e) => setManual({ ...manual, field: e.target.value })}>
+                <option value="title">Title</option>
+                <option value="meta_description">Meta description</option>
+              </select>
+              <input value={manual.current_value} onChange={(e) => setManual({ ...manual, current_value: e.target.value })} placeholder="Current value" />
+              <input value={manual.proposed_value} onChange={(e) => setManual({ ...manual, proposed_value: e.target.value })} placeholder="Proposed value" />
+              <button className="btn" type="submit">Create patch</button>
+            </form>
+          </details>
+          {!list.patches.length && <p className="kr-muted">No patches in this view. Suggest fixes from a crawl or create one manually.</p>}
+          {list.patches.length > 0 && (
+            <div className="kr-table-wrap">
+            <table className="kr-table">
+              <thead><tr><th>Page</th><th>Field</th><th>Change</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody>
+                {list.patches.map((patch) => (
+                  <tr key={patch.id}>
+                    <td className="kr-muted">{patch.page_url}</td>
+                    <td>{patch.field}</td>
+                    <td className="kr-muted">
+                      {(patch.current_value || '∅').slice(0, 60)}{(patch.current_value || '').length > 60 ? '…' : ''}
+                      {' → '}
+                      {(patch.proposed_value || '∅').slice(0, 60)}{(patch.proposed_value || '').length > 60 ? '…' : ''}
+                    </td>
+                    <td>
+                      {patch.status}
+                      <div className="kr-muted">
+                        {patch.applied_at ? `applied ${String(patch.applied_at).slice(0, 10)}` : ''}
+                        {patch.rolled_back_at ? ` · rolled back ${String(patch.rolled_back_at).slice(0, 10)}` : ''}
+                      </div>
+                    </td>
+                    <td>
+                      <button className="btn" type="button" onClick={() => showDiff(patch)}>Preview diff</button>
+                      {' '}
+                      {patch.status === 'suggested' && <button className="btn pri" type="button" onClick={() => act(patch, 'approve')}>Approve</button>}
+                      {' '}
+                      {patch.status === 'suggested' && <button className="btn" type="button" onClick={() => act(patch, 'reject')}>Reject</button>}
+                      {' '}
+                      {patch.status === 'approved' && <button className="btn pri" type="button" onClick={() => act(patch, 'apply')}>Apply</button>}
+                      {' '}
+                      {patch.status === 'applied' && <button className="btn" type="button" onClick={() => act(patch, 'rollback')}>Rollback</button>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            </div>
+          )}
+          {diff && (
+            <div className="kr-banner">
+              <strong>Diff preview — {diff.field} on {diff.page_url}</strong> (status: {diff.status})
+              <pre style={{ whiteSpace: 'pre-wrap', margin: '8px 0 0', fontFamily: 'monospace', fontSize: 12 }}>{diff.diff || '(no line differences)'}</pre>
+              {diff.previous_value !== null && diff.previous_value !== undefined && (
+                <p className="kr-muted">Prior version (rollback target): {diff.previous_value || '∅'}</p>
+              )}
+            </div>
+          )}
+        </>
+      )}
     </section>
   )
 }
@@ -4895,6 +5216,306 @@ function AiPageScan() {
         <Metric label="Content" value="unavailable" />
       </div>
       <p className="kr-banner">For an unconnected URL, show visible-page findings only. Never display private visitor data.</p>
+    </section>
+  )
+}
+
+function IndexNow() {
+  const [form, setForm] = useState({ host: '', key: '', action: 'updated', urls: '', key_location: '' })
+  const [checkKey, setCheckKey] = useState(true)
+  const [report, setReport] = useState(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState('')
+  const [observe, setObserve] = useState({ url: '', indexing_status: 'indexed', note: '' })
+  async function loadReport() {
+    setReport(await api('/api/module-03/indexnow/report'))
+  }
+  useEffect(() => {
+    loadReport().catch(() => setReport(null))
+  }, [])
+  async function submit(event) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    setMessage('')
+    try {
+      const result = await api('/api/module-03/indexnow/submit', {
+        method: 'POST',
+        body: JSON.stringify({
+          host: form.host,
+          key: form.key,
+          action: form.action,
+          urls: form.urls.split(/[\n,]/).map((item) => item.trim()).filter(Boolean),
+          key_location: form.key_location || undefined,
+          check_key_file: checkKey,
+        }),
+      })
+      const sub = result.submission
+      setMessage(`Submission recorded: HTTP ${sub.http_status ?? 'failed'} · ${sub.accepted ? 'accepted' : 'not accepted'} · ${(sub.urls || []).length} URL(s). Indexing is tracked separately.`)
+      await loadReport()
+    } catch (err) { setError(err.message) } finally { setBusy(false) }
+  }
+  async function addObservation(event) {
+    event.preventDefault()
+    setError('')
+    try {
+      await api('/api/module-03/indexnow/observe', {
+        method: 'POST',
+        body: JSON.stringify({
+          url: observe.url,
+          indexing_status: observe.indexing_status,
+          note: observe.note || undefined,
+        }),
+      })
+      setObserve({ url: '', indexing_status: 'indexed', note: '' })
+      await loadReport()
+    } catch (err) { setError(err.message) }
+  }
+  const summary = report?.summary
+  return (
+    <section className="kr-card">
+      <h2>IndexNow</h2>
+      <p className="kr-muted">
+        Notify participating search engines (Bing, Yandex, Seznam and others) when a URL is added,
+        updated, or removed. IndexNow does not guarantee indexing — submission and indexing status
+        are tracked separately.
+      </p>
+      <form className="kr-simple" onSubmit={submit}>
+        <label className="kr-field">
+          <span>Host</span>
+          <input value={form.host} onChange={(e) => setForm({ ...form, host: e.target.value })} placeholder="example.com" />
+        </label>
+        <label className="kr-field">
+          <span>IndexNow key</span>
+          <input value={form.key} onChange={(e) => setForm({ ...form, key: e.target.value })} placeholder="your-key-from-key-txt" />
+        </label>
+        <label className="kr-field">
+          <span>Action</span>
+          <select value={form.action} onChange={(e) => setForm({ ...form, action: e.target.value })}>
+            <option value="added">Added</option>
+            <option value="updated">Updated</option>
+            <option value="deleted">Removed</option>
+          </select>
+        </label>
+        <button className="btn pri" type="submit" disabled={busy || !form.host.trim() || !form.key.trim() || !form.urls.trim()}>
+          {busy ? 'Submitting…' : 'Submit to IndexNow'}
+        </button>
+      </form>
+      <p className="kr-muted" style={{ marginTop: -8 }}>
+        URLs (one per line or comma separated, max 10,000):
+        <textarea className="kr-textarea" rows="3" style={{ width: '100%' }} value={form.urls} onChange={(e) => setForm({ ...form, urls: e.target.value })} placeholder={'https://example.com/new-page'} />
+        <label>
+          <input type="checkbox" checked={checkKey} onChange={(e) => setCheckKey(e.target.checked)} />
+          Check {form.key ? `${form.key}.txt` : 'key.txt'} on the host before submitting (recommended)
+        </label>
+      </p>
+      {error && <p className="kr-error">{error}</p>}
+      {message && <p className="kr-banner ok">{message}</p>}
+      {report && (
+        <>
+          <p className="kr-banner">{report.disclaimer}</p>
+          {summary && (
+            <div className="kr-banner">
+              <strong>{summary.submissions} submission{summary.submissions === 1 ? '' : 's'}</strong>
+              {' · '}{summary.accepted_submissions} accepted by engine
+              {' · '}{summary.urls_submitted} URL(s) submitted
+              <br />
+              <strong>{summary.observations} indexing observation{summary.observations === 1 ? '' : 's'}</strong>
+              {' · '}{summary.urls_observed_indexed} URL(s) observed indexed — recorded separately
+            </div>
+          )}
+          <h3>Submissions (engine responses)</h3>
+          {!report.submissions.length && <p className="kr-muted">No submissions yet.</p>}
+          {report.submissions.length > 0 && (
+            <div className="kr-table-wrap">
+            <table className="kr-table">
+              <thead><tr><th>When</th><th>Host</th><th>Action</th><th>URLs</th><th>Engine response</th><th>Key check</th><th>Observed indexing (separate)</th></tr></thead>
+              <tbody>
+                {report.submissions.map((sub) => (
+                  <tr key={sub.id}>
+                    <td className="kr-muted">{String(sub.submitted_at || '').slice(0, 16).replace('T', ' ')}</td>
+                    <td>{sub.host}</td>
+                    <td>{sub.action_type}</td>
+                    <td>{(sub.urls || []).length}</td>
+                    <td>
+                      HTTP {sub.http_status ?? '—'} · {sub.accepted ? 'accepted' : 'not accepted'}
+                      <div className="kr-muted">{(sub.response_body || '').slice(0, 120)}</div>
+                    </td>
+                    <td className="kr-muted">
+                      {sub.key_check?.checked
+                        ? sub.key_check.reachable
+                          ? `key.txt reachable${sub.key_check.body_matches_key ? ' (matches)' : ' (content differs)'}`
+                          : `key.txt not reachable${sub.key_check.error ? `: ${sub.key_check.error.slice(0, 60)}` : ''}`
+                        : 'not checked'}
+                    </td>
+                    <td className="kr-muted">
+                      {sub.observed_indexing
+                        ? Object.entries(sub.observed_indexing).map(([status, count]) => `${status}: ${count}`).join(', ')
+                        : 'no observation yet'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            </div>
+          )}
+          <h3>Record indexing observation (separate record)</h3>
+          <form className="kr-row" onSubmit={addObservation}>
+            <input value={observe.url} onChange={(e) => setObserve({ ...observe, url: e.target.value })} placeholder="https://example.com/new-page" />
+            <select value={observe.indexing_status} onChange={(e) => setObserve({ ...observe, indexing_status: e.target.value })}>
+              <option value="indexed">Indexed</option>
+              <option value="not_indexed">Not indexed</option>
+              <option value="pending">Pending</option>
+              <option value="unknown">Unknown</option>
+            </select>
+            <input value={observe.note} onChange={(e) => setObserve({ ...observe, note: e.target.value })} placeholder="Note (optional)" />
+            <button className="btn" type="submit" disabled={!observe.url.trim()}>Record observation</button>
+          </form>
+          {!report.observations.length && <p className="kr-muted">No observations yet. After submitting, check the search engine later and record what you see.</p>}
+          {report.observations.length > 0 && (
+            <div className="kr-table-wrap">
+            <table className="kr-table">
+              <thead><tr><th>When</th><th>URL</th><th>Indexing status</th><th>Source</th><th>Note</th></tr></thead>
+              <tbody>
+                {report.observations.map((obs) => (
+                  <tr key={obs.id}>
+                    <td className="kr-muted">{String(obs.observed_at || '').slice(0, 16).replace('T', ' ')}</td>
+                    <td className="kr-muted">{obs.url}</td>
+                    <td><strong>{obs.indexing_status}</strong></td>
+                    <td>{obs.source}</td>
+                    <td className="kr-muted">{obs.note || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  )
+}
+
+function SeoToolbar() {
+  const [url, setUrl] = useState('')
+  const [snapshot, setSnapshot] = useState(null)
+  const [comparison, setComparison] = useState(null)
+  const [checker, setChecker] = useState('keyword')
+  const [checkForm, setCheckForm] = useState({ keyword: '', domain: '' })
+  const [checkResult, setCheckResult] = useState(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const CHECKERS = [
+    ['keyword', 'Keyword', (form) => form.keyword.trim()],
+    ['serp', 'SERP', (form) => form.keyword.trim() && form.domain.trim()],
+    ['backlink', 'Backlink', () => url.trim()],
+    ['broken-link', 'Broken link', () => url.trim()],
+    ['authority', 'Authority', (form) => form.domain.trim()],
+  ]
+  async function inspect(event) {
+    event?.preventDefault()
+    setBusy(true)
+    setError('')
+    setComparison(null)
+    try { setSnapshot(await api(`/api/module-03/toolbar/inspect?url=${encodeURIComponent(url.trim())}`)) }
+    catch (err) { setError(err.message); setSnapshot(null) } finally { setBusy(false) }
+  }
+  async function compare() {
+    setError('')
+    try { setComparison(await api(`/api/module-03/toolbar/compare?url=${encodeURIComponent(url.trim())}`)) }
+    catch (err) { setError(err.message) }
+  }
+  async function runChecker(event) {
+    event.preventDefault()
+    setError('')
+    try {
+      setCheckResult(await api('/api/module-03/toolbar/check', {
+        method: 'POST',
+        body: JSON.stringify({ checker, url: url.trim() || undefined, domain: checkForm.domain.trim() || undefined, keyword: checkForm.keyword.trim() || undefined }),
+      }))
+    } catch (err) { setCheckResult(null); setError(err.message) }
+  }
+  const timeInfo = comparison?.comparison?.crawl_time
+  return (
+    <section className="kr-card">
+      <h2>SEO Toolbar &amp; Free Checkers</h2>
+      <p className="kr-muted">
+        Inspect SEO information for any crawled URL like a browser toolbar, run focused quick
+        checks, and compare a toolbar result with the same URL in the site audit — differences
+        in crawl time are flagged.
+      </p>
+      <form className="kr-simple" onSubmit={inspect}>
+        <label className="kr-field">
+          <span>URL</span>
+          <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://www.python.org/about/" />
+        </label>
+        <button className="btn pri" type="submit" disabled={busy || !url.trim()}>{busy ? 'Loading…' : 'Inspect'}</button>
+        <button className="btn" type="button" disabled={!url.trim()} onClick={compare}>Compare with audit</button>
+      </form>
+      {error && <p className="kr-error">{error}</p>}
+      {snapshot && (
+        <>
+          <p className="kr-banner">{snapshot.disclaimer}</p>
+          {snapshot.status === 'not_in_index' ? (
+            <p className="kr-muted">{snapshot.disclaimer}</p>
+          ) : (
+            <>
+              <div className="kr-metrics">
+                <Metric label="HTTP status" value={snapshot.http_status} />
+                <Metric label="Title length" value={snapshot.title ? snapshot.title.length : 'missing'} />
+                <Metric label="Meta description" value={snapshot.meta_description ? `${snapshot.meta_description.length} chars` : 'missing'} />
+                <Metric label="Headings" value={snapshot.heading_count} />
+                <Metric label="Words" value={snapshot.word_count} />
+                <Metric label="Links (in / out / in-bound)" value={`${snapshot.links.internal} / ${snapshot.links.external} / ${snapshot.links.inbound}`} />
+              </div>
+              <p className="kr-muted">Title: {snapshot.title || '—'} · Canonical: {snapshot.canonical_url || '—'}</p>
+              <p className="kr-muted">
+                Toolbar crawled at: {snapshot.crawled_at ? String(snapshot.crawled_at).slice(0, 16).replace('T', ' ') : 'unknown'} ·
+                {' '}Checks: {Object.entries(snapshot.checks || {}).map(([k, v]) => `${k}: ${v ? 'ok' : 'issue'}`).join(', ')}
+              </p>
+            </>
+          )}
+        </>
+      )}
+      {comparison && (
+        <div className="kr-banner">
+          <strong>Toolbar vs audit comparison</strong>
+          {comparison.comparison?.audit_found === false && <p className="kr-muted">{comparison.comparison.summary}</p>}
+          {comparison.comparison?.audit_found && (
+            <>
+              <p style={{ margin: '6px 0' }}>
+                Toolbar crawl time: {timeInfo?.toolbar_crawled_at ? String(timeInfo.toolbar_crawled_at).slice(0, 16).replace('T', ' ') : 'unknown'}
+                {' · '}Audit crawl time: {timeInfo?.audit_crawled_at ? String(timeInfo.audit_crawled_at).slice(0, 16).replace('T', ' ') : 'unknown'}
+              </p>
+              <p style={{ margin: '6px 0' }} className={timeInfo?.crawl_times_differ ? 'kr-error' : ''}>
+                {timeInfo?.crawl_times_differ
+                  ? `Crawl time difference flagged: ${timeInfo.difference_hours} hours between toolbar and audit snapshots. ${comparison.comparison.summary}`
+                  : `Crawl times match (${timeInfo?.difference_hours ?? '?'} hours apart).`}
+              </p>
+              {comparison.comparison.field_differences.length > 0 ? (
+                <p style={{ margin: '6px 0' }}>Field differences: {comparison.comparison.field_differences.map((d) => `${d.field} (toolbar: "${(d.toolbar || '∅').slice(0, 40)}" vs audit: "${(d.audit || '∅').slice(0, 40)}")`).join(' | ')}</p>
+              ) : (
+                <p style={{ margin: '6px 0' }} className="kr-muted">No title/meta/canonical/status differences between the two snapshots.</p>
+              )}
+            </>
+          )}
+        </div>
+      )}
+      <h3>Free checkers</h3>
+      <form className="kr-row" onSubmit={runChecker}>
+        <select value={checker} onChange={(e) => setChecker(e.target.value)}>
+          {CHECKERS.map(([id, label]) => <option key={id} value={id}>{label} checker</option>)}
+        </select>
+        <input value={checkForm.keyword} onChange={(e) => setCheckForm({ ...checkForm, keyword: e.target.value })} placeholder="Keyword (keyword/SERP checks)" />
+        <input value={checkForm.domain} onChange={(e) => setCheckForm({ ...checkForm, domain: e.target.value })} placeholder="Domain (SERP/authority checks)" />
+        <button className="btn pri" type="submit">Run check</button>
+      </form>
+      {checkResult && (
+        <pre className="kr-banner" style={{ whiteSpace: 'pre-wrap', fontFamily: 'monospace', fontSize: 12 }}>
+          {JSON.stringify(checkResult, null, 2)}
+        </pre>
+      )}
     </section>
   )
 }
@@ -4922,7 +5543,10 @@ const VIEW_COMPONENTS = {
   'seo-toolbar': SeoToolbar,
   'bot-analytics': BotAnalytics,
   'sensor-seoquake': SensorSeoquake,
-  indexnow: IndexNowView,
+  indexnow: IndexNow,
   'seo-patches': SeoPatches,
   'ai-page-scan': AiPageScan,
+  bots: BotAnalytics,
+  patches: SeoPatches,
+  toolbar: SeoToolbar,
 }

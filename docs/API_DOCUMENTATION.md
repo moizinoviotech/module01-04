@@ -219,3 +219,18 @@ GET  /api/module-02/health
 ```
 
 DR scores a domain's backlink profile. UR scores a page's link strength. They are not Google metrics. Licensed third-party scores include provider, scale, and observation date. Unlicensed scores stay empty. `POST /dr-ur/crawl` runs a bounded same-domain crawl and harvests internal, outbound, and already-indexed inbound links from the crawler store. Lookup returns referring domains, inbound links, internal links, outbound links, strong pages, indexed pages, risk signals, and licensed observation history. Internal crawler strength is labeled separately and is not Ahrefs DR/UR. The crawler cannot discover unknown web-wide backlinks. Compare reports licensed and internal deltas; a licensed DR winner is only named when both sides have licensed scores.
+
+## Module 03 — Technical Audit
+
+AH-M03 lives in `backend/modules/module_03_technical_audit/bot_analytics/`. No paid API is required. Identity checks use reverse DNS, forward confirmation, and cached official IP ranges from Google and OpenAI.
+
+### AH-M03 Bot Analytics and spoofed bots
+
+```http
+POST /api/module-03/bot-analytics/ingest
+POST /api/module-03/bot-analytics/import
+GET  /api/module-03/bot-analytics/report
+GET  /api/module-03/health
+```
+
+The connected server captures live requests (IP, user agent, URL). Imports accept JSON rows or Combined access-log lines from `server_logs` / `cdn_logs`. A crawler name in the user agent is a claim only. Googlebot is checked against Google's published common-crawler ranges. GPTBot and OAI-SearchBot are checked against OpenAI's published ranges. Bingbot stays on reverse DNS plus forward confirmation. Ranges are cached locally and refreshed daily. Verified, unverified, and spoofed requests are returned in different groups. An IP missing from a published range is not automatically spoofed.

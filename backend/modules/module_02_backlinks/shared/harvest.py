@@ -82,4 +82,6 @@ async def harvest_indexed_links(
         "discovery": discovery,
         "pages_indexed": sum(int(item.get("pages_indexed") or 0) for item in crawls),
         "stored_links": sum(int(item.get("stored_links") or 0) for item in crawls),
+        "tavily": (crawls[0] or {}).get("tavily") if crawls else None,
+        "performance": (crawls[0] or {}).get("performance") if crawls else None,
     }

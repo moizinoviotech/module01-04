@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 
 from config import settings, validate_runtime_settings
+from modules.module_03_technical_audit.bot_analytics.capture import install_bot_capture
 from shared.crawler.store import init_store
 from shared.database.connection import database_health
 
@@ -33,6 +34,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+install_bot_capture(app)
 
 
 @app.get("/health", tags=["system"])
@@ -91,13 +93,18 @@ def register_routers() -> None:
     from features.site_audit.routes import audit_router, router as site_audit_router
     from modules.module_01_keyword_research.routes import get_module_01_routers
     from modules.module_02_backlinks.routes import get_module_02_routers
+    from modules.module_03_technical_audit.routes import get_module_03_routers
+    from shared.tavily_routes import router as tavily_router
 
     app.include_router(global_crawler_router)
+    app.include_router(tavily_router)
     app.include_router(audit_router)
     app.include_router(site_audit_router)
     for module_router in get_module_01_routers():
         app.include_router(module_router)
     for module_router in get_module_02_routers():
+        app.include_router(module_router)
+    for module_router in get_module_03_routers():
         app.include_router(module_router)
 
     if settings.DEBUG and settings.ENABLE_DEV_FIXTURES:

@@ -85,7 +85,7 @@ export const moduleSidebars = {
       title: 'Site audit',
       caret: true,
       items: [
-        { label: 'Site Audit', view: 'site-audit' },
+        { label: 'Site Audit', view: 'site-audit', active: true },
         { label: 'Technical SEO Site Audit', view: 'technical-audit' },
         { label: 'SEO Toolbar & Free Checkers', view: 'seo-toolbar' },
       ],

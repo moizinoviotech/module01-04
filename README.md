@@ -1,9 +1,10 @@
-# SEO Platform — Module 01 & 02
+# SEO Platform — Module 01, 02 & 03
 
 FastAPI backend + React (Vite) frontend. Delivered modules:
 
 - **Module 01 — Keyword Research** (Keywords Explorer, Strategy, Rank Tracker, Maps, GSC, Analytics, Cannibalization, AI visibility)
 - **Module 02 — Backlinks** (DR/UR crawl profile, unlinked mentions, gap, authority network, risk/outreach, reports, optional Ahrefs/DataForSEO/SerpAPI)
+- **Module 03 — Technical Audit** (Bot Analytics and spoofed-bot checks from connected server/request data; no external API)
 
 Unavailable licensed metrics stay empty (`null` / `—`). They are never invented.
 

@@ -109,19 +109,40 @@ async def search_external_pages(
             "organic_count": 0,
             "message": "Search query is required. Candidates stay empty and are not invented.",
         }
+    started = time.monotonic()
     try:
         payload = await live_google_organic(text, num=max(10, int(limit or 10)))
     except Exception as exc:  # noqa: BLE001
-        return {
+        payload = {
             "status": "unavailable",
             "provider": "none",
             "query": text,
-            "candidates": [],
-            "organic_count": 0,
+            "organic_results": [],
             "message": f"Mention search failed ({exc}). Candidates stay empty and are not invented.",
         }
+    serp_ms = round((time.monotonic() - started) * 1000, 1)
     organic = list(payload.get("organic_results") or [])
     candidates = _candidate_urls(organic, exclude_domains=exclude_domains, limit=limit)
+    tavily_info: dict[str, Any] | None = None
+    from shared.tavily import compare_timing, tavily_enabled, tavily_search
+
+    if tavily_enabled():
+        tavily_info = await tavily_search(
+            text,
+            max_results=limit,
+            exclude_domains=exclude_domains,
+        )
+        extra = _candidate_urls(
+            [{"url": url} for url in (tavily_info.get("urls") or [])],
+            exclude_domains=exclude_domains,
+            limit=max(int(limit or MAX_SERP_CANDIDATES), 10),
+        )
+        for url in extra:
+            if url not in candidates:
+                candidates.append(url)
+            if len(candidates) >= max(int(limit or MAX_SERP_CANDIDATES), 10):
+                break
+    compare = compare_timing(crawler_ms=serp_ms, tavily_ms=(tavily_info or {}).get("ms"))
     status = "available" if candidates else (payload.get("status") or "unavailable")
     info = payload.get("search_information") if isinstance(payload.get("search_information"), dict) else {}
     total_results = info.get("total_results")
@@ -129,18 +150,31 @@ async def search_external_pages(
         total_results = int(total_results) if total_results is not None else None
     except (TypeError, ValueError):
         total_results = None
+    provider = payload.get("provider") or "none"
+    if provider in {None, "none"} and (tavily_info or {}).get("urls"):
+        provider = "tavily"
+    message = None if candidates else (
+        payload.get("message")
+        or (tavily_info or {}).get("message")
+        or "Mention search returned no external pages. Candidates stay empty and are not invented."
+    )
+    if tavily_info and tavily_info.get("ms") is not None:
+        extra_note = (
+            f" Tavily search {tavily_info.get('ms')} ms vs SERP {serp_ms} ms"
+            + (f" ({compare.get('faster')} faster)." if compare.get("faster") else ".")
+        )
+        message = (message or "Candidate pages found.") + extra_note
     return {
         "status": status,
-        "provider": payload.get("provider") or "none",
+        "provider": provider,
         "query": text,
         "candidates": candidates,
         "organic_results": organic,
         "organic_count": len(organic),
         "total_results": total_results,
-        "message": None if candidates else (
-            payload.get("message")
-            or "Mention search returned no external pages. Candidates stay empty and are not invented."
-        ),
+        "tavily": tavily_info,
+        "performance": compare,
+        "message": message,
     }
 
 
@@ -466,7 +500,10 @@ async def discover_backlinks(
             "organic_count": serp.get("organic_count") or 0,
             "total_results": serp.get("total_results"),
             "message": serp.get("message"),
+            "tavily": serp.get("tavily"),
         },
+        "tavily": serp.get("tavily"),
+        "performance": serp.get("performance"),
         "verified_links": verified_count,
         "mention_only": int(verified.get("mention_only") or 0),
         "index": {

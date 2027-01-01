@@ -328,6 +328,46 @@ async def _index_url(url: str) -> dict[str, Any]:
     }
 
 
+async def _seed_tavily_urls(seed: str, tracked: str, seen: set[str]) -> dict[str, Any]:
+    """Ask Tavily for extra same-domain URLs, then fetch them with the local crawler."""
+    from shared.tavily import compare_timing, tavily_crawl, tavily_enabled
+
+    if not tavily_enabled():
+        return {"used": False, "urls": [], "indexed": 0, "results": [], "compare": compare_timing(crawler_ms=None, tavily_ms=None)}
+    payload = await tavily_crawl(seed)
+    extras: list[str] = []
+    for raw in payload.get("urls") or []:
+        url = normalize_url(raw) or raw
+        if not url or url in seen or not _host_matches(url, tracked) or not _crawlable(url):
+            continue
+        extras.append(url)
+        if len(extras) >= MAX_PAGES:
+            break
+    extra_results: list[dict[str, Any]] = []
+    indexed = 0
+    stored_links = 0
+    for url in extras:
+        if url in seen:
+            continue
+        seen.add(url)
+        result = await _index_url(url)
+        extra_results.append(result)
+        if result.get("ok"):
+            indexed += 1
+            stored_links += int(result.get("stored_links") or 0)
+    return {
+        "used": True,
+        "status": payload.get("status"),
+        "tavily_ms": payload.get("ms"),
+        "tavily_urls": len(payload.get("urls") or []),
+        "seeded_urls": extras,
+        "indexed": indexed,
+        "stored_links": stored_links,
+        "results": extra_results,
+        "message": payload.get("message"),
+    }
+
+
 async def crawl_domain_links(domain: str, *, start_url: str | None = None) -> dict[str, Any]:
     """Crawl the domain homepage plus a bounded set of same-domain links."""
     tracked = normalize_domain(domain or start_url or "")
@@ -354,6 +394,15 @@ async def crawl_domain_links(domain: str, *, start_url: str | None = None) -> di
             for follow in result.get("follow_urls") or []:
                 if follow not in seen and follow not in queued and _host_matches(follow, tracked):
                     queued.append(follow)
+    crawler_ms = round((time.monotonic() - started_at) * 1000, 1)
+    tavily_info = await _seed_tavily_urls(seed, tracked, seen)
+    if tavily_info.get("used"):
+        results.extend(tavily_info.get("results") or [])
+        indexed += int(tavily_info.get("indexed") or 0)
+        stored_links += int(tavily_info.get("stored_links") or 0)
+    from shared.tavily import compare_timing
+
+    compare = compare_timing(crawler_ms=crawler_ms, tavily_ms=tavily_info.get("tavily_ms"))
     harvest = {"harvested_pages": 0, "stored_links": 0, "skipped_pages": 0, "network": False}
     failed = sum(1 for item in results if not item.get("ok"))
     if indexed <= 0:
@@ -365,6 +414,11 @@ async def crawl_domain_links(domain: str, *, start_url: str | None = None) -> di
         message = (
             f"Saved {indexed} page(s) from {tracked} and stored {stored_links} link(s). "
             "This is the crawler's site graph, not Ahrefs DR/UR and not a web-wide backlink index."
+        )
+    if tavily_info.get("used") and tavily_info.get("tavily_ms") is not None:
+        message = (
+            f"{message} Tavily crawl {tavily_info.get('tavily_ms')} ms vs local crawler {crawler_ms} ms"
+            + (f" ({compare.get('faster')} faster)." if compare.get("faster") else ".")
         )
     return {
         "started": True,
@@ -378,4 +432,9 @@ async def crawl_domain_links(domain: str, *, start_url: str | None = None) -> di
         "results": results,
         "message": message,
         "crawler": "module_02_bounded",
+        "tavily": {
+            **tavily_info,
+            "compare": compare,
+        },
+        "performance": compare,
     }
