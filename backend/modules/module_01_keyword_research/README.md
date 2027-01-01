@@ -16,7 +16,6 @@ This package is independent of other application modules.
 - `shared_services/` — Module 01-only metrics, auth, persistence, and crawler adapter
 - `routes/` — router aggregation
 - `schemas/` — shared request schemas
-- `tests/` — module smoke tests
 
 ## Dependency rules
 

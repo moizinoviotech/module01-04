@@ -27,10 +27,3 @@ npm install
 npm run dev
 ```
 
-## Tests
-
-From the repo root (uses `pytest.ini`, `pythonpath = backend`):
-
-```powershell
-pytest
-```

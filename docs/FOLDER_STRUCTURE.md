@@ -20,6 +20,5 @@ ahrefs-1/
 │   ├── shared/crawler.sql
 │   ├── features/          (module + crawler SQL)
 │   └── migrations/
-├── tests/
 └── docs/
 ```

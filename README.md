@@ -12,7 +12,6 @@ Unavailable licensed metrics stay empty (`null` / `—`). They are never invente
 - `frontend/` — Vite + React UI
 - `backend/` — FastAPI app, crawler, Module 01, Module 02
 - `database/` — crawler schema, module SQL, versioned migrations
-- `tests/` — pytest
 - `docs/` — setup, API, schema notes
 
 ## Quick start

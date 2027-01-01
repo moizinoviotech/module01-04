@@ -20,4 +20,4 @@ Live volume, CPC, Google SERP, Maps, Ahrefs DR/UR, GSC, GA, and AI answers need 
 - `backend/features/` — global crawler + site audit only
 - `backend/modules/` — Module 01 and Module 02
 - `database/` — SQL schema and migrations
-- `tests/` — pytest
+- `docs/` — project documentation

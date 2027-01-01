@@ -12,5 +12,3 @@ lxml
 playwright
 python-jose[cryptography]
 passlib[bcrypt]
-pytest
-pytest-asyncio
