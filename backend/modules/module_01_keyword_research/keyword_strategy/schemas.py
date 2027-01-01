@@ -25,6 +25,11 @@ class StrategyRequest(BaseModel):
     name: str
 
 
+class StrategyFromListRequest(BaseModel):
+    list_id: str
+    name: str | None = None
+
+
 class StrategyClusterRequest(BaseModel):
     name: str
     pillar_keyword_id: str | None = None

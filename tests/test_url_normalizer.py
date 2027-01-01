@@ -17,6 +17,11 @@ def test_normalize_sorts_query_and_drops_tracking_params():
     assert result == "https://example.com/search?a=1&b=2"
 
 
+def test_normalize_strips_google_srsltid():
+    result = normalize_url("https://ronin.pk/?srsltid=AY6E960j4_example")
+    assert result == "https://ronin.pk/"
+
+
 def test_normalize_rejects_non_http_and_credentials():
     assert normalize_url("mailto:hi@example.com") is None
     assert normalize_url("https://user:pass@example.com/") is None

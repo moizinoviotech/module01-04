@@ -174,6 +174,17 @@ async def refresh_volume_metrics(payload: VolumeRefreshRequest) -> dict[str, Any
         raise _http_error(exc) from exc
 
 
+@module_router.post("/metrics/refresh-dataforseo")
+async def refresh_volume_metrics_dataforseo(payload: VolumeRefreshRequest) -> dict[str, Any]:
+    try:
+        return await get_keywords_explorer_service().refresh_volume_metrics_dataforseo(
+            payload.keyword_ids,
+            limit=payload.limit,
+        )
+    except (KeywordsExplorerError, KeywordRepositoryError) as exc:
+        raise _http_error(exc) from exc
+
+
 @module_router.get("/clusters")
 async def list_clusters(market: str = "default") -> dict[str, Any]:
     try:

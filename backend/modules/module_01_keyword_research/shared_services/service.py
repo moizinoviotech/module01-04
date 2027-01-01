@@ -18,12 +18,17 @@ from modules.module_01_keyword_research.personal_keyword_difficulty.analysis imp
 from modules.module_01_keyword_research.shared_services.gemini import GeminiApiError, check_ai_answer
 from modules.module_01_keyword_research.shared_services.repository import ModuleRepositoryError, get_module_repository
 from modules.module_01_keyword_research.shared_services.geo import generate_grid
+from modules.module_01_keyword_research.shared_services.dataforseo_keywords import (
+    dataforseo_configured,
+    dataforseo_keyword_difficulty_lookup,
+)
 from modules.module_01_keyword_research.shared_services.integrations import (
     ai_source_available,
     gsc_source_available,
     integration_status,
     maps_source_available,
     ranking_source_available,
+    volume_source_available,
 )
 from modules.module_01_keyword_research.shared_services.metrics import (
     alert_side,
@@ -36,17 +41,20 @@ from modules.module_01_keyword_research.shared_services.metrics import (
     weighted_visibility,
 )
 from modules.module_01_keyword_research.shared_services.crawler_adapter import get_crawler_adapter
+from modules.module_01_keyword_research.shared_services.live_serp import live_google_maps, live_google_organic
 from modules.module_01_keyword_research.shared_services.serpapi import (
-    SerpApiError,
+    find_all_domain_rankings,
     find_domain_ranking,
     find_maps_ranking,
     location_for,
     resolve_search_location,
-    search_google,
-    search_google_maps,
 )
+from modules.module_01_keyword_research.keywords_explorer.keyword_clustering import cluster_keywords
 from modules.module_01_keyword_research.keywords_explorer.metric_filters import matches_metric_filters
+from modules.module_01_keyword_research.keywords_explorer.parent_topic import generate_parent_topic
 from modules.module_01_keyword_research.keywords_explorer.related_keywords import find_related_keywords
+from modules.module_01_keyword_research.keywords_explorer.search_intent import classify_intent
+from modules.module_01_keyword_research.keywords_explorer.serp_analysis import serp_analysis
 from modules.module_01_keyword_research.keywords_explorer.repository import get_keyword_repository
 from modules.module_01_keyword_research.keywords_explorer.service import (
     _public_keyword,
@@ -203,21 +211,47 @@ class KeywordResearchService:
         detail = await get_keywords_explorer_service().get_keyword(keyword_id)
         if not detail:
             return None
-        related, history = await asyncio.gather(
+        related, history, serp = await asyncio.gather(
             get_keywords_explorer_service().related(keyword_id),
             self.repo.list_metric_history(keyword_id),
+            serp_analysis(
+                keyword=detail.get("keyword"),
+                market=detail.get("market") if detail.get("market") not in {None, "", "default"} else "US",
+                language=detail.get("language") or "en",
+            ),
         )
+        serp_status = serp.get("serp_status") or "unavailable"
+        volume_connected = detail.get("search_volume") is not None or detail.get("cpc") is not None
         return {
             **detail,
-            "clicks": None,
-            "traffic_potential": None,
+            "clicks": detail.get("clicks") if detail.get("clicks") is not None else await self._gsc_clicks_for_keyword(detail.get("keyword")),
+            "traffic_potential": detail.get("traffic_potential"),
             "competition": None,
-            "serp": {"status": "unavailable", "results": [], "features": []},
+            "serp": {
+                "status": serp_status,
+                "results": serp.get("results") or [],
+                "features": serp.get("features") or [],
+                "related_questions": serp.get("related_questions") or [],
+                "related_searches": serp.get("related_searches") or [],
+                "disclaimer": serp.get("disclaimer") or serp.get("message"),
+                "message": serp.get("message"),
+            },
             "search_volume_trend": history,
             "related": (related or {}).get("related") or [],
             "disclaimer": (
-                "Search volume, CPC, clicks, traffic potential, and SERP rows stay unavailable "
-                "until an authorized measurement source is connected."
+                "Volume and CPC come from DataForSEO or Keyword Planner when a measured source is connected. "
+                if volume_connected
+                else (
+                    "Volume and CPC stay empty until DataForSEO or Keyword Planner is connected. "
+                    if not volume_source_available()
+                    else "Volume and CPC stay empty until a measured lookup returns values. "
+                )
+            )
+            + "Clicks come from Search Console query rows when they exist. "
+            + (
+                "SERP rows come from live Google results."
+                if serp_status == "available"
+                else "SERP rows stay empty until a ranking source is connected."
             ),
         }
 
@@ -269,13 +303,30 @@ class KeywordResearchService:
         seed = normalize_keyword(query) if query else ""
         crawler_meta: dict[str, Any] = {}
         crawler_corpus: list[dict[str, Any]] = []
-        if seed:
+        dataforseo_meta: dict[str, Any] = {}
+        if seed and mode != "people_also_talk":
+            if dataforseo_configured():
+                try:
+                    dataforseo_meta = await explorer.import_dataforseo_keyword_ideas(
+                        seed,
+                        market=market,
+                        language=language,
+                        limit=max(limit, 50),
+                    )
+                except Exception as exc:
+                    dataforseo_meta = {
+                        "status": "unavailable",
+                        "provider": "dataforseo",
+                        "items": [],
+                        "message": str(exc),
+                    }
             crawler_meta = await explorer.crawler_keywords_for_seed(
                 seed,
                 market=market,
                 language=language,
                 limit=max(limit, 50),
-                include_extracted=mode in {"questions", "long_tail", "related"},
+                include_extracted=mode in {"questions", "long_tail", "related", "also_rank"},
+                allow_crawl=False,
             )
             crawler_corpus = [
                 item
@@ -283,19 +334,40 @@ class KeywordResearchService:
                 if matches_metric_filters(item, metric_filters)
                 and (not intent or item.get("intent") == intent)
             ]
-        use_query_filter = not (seed and mode in {"questions", "long_tail", "related"})
-        listed = await explorer.list_keywords(
-            q=query if use_query_filter else None,
-            intent=intent,
-            market=market,
-            language=language,
-            device=device,
-            limit=10000,
-            offset=0,
-            **metric_filters,
-        )
-        items = [item for item in listed["items"] if matches_metric_filters(item, metric_filters)]
-        items = _merge_keywords(items, crawler_corpus if mode != "matching" else [])
+        if mode == "people_also_talk":
+            items = await self._people_also_talk_items(
+                query=query or seed,
+                market=market,
+                language=language,
+                device=device,
+                intent=intent,
+                metric_filters=metric_filters,
+            )
+            listed = {"items": items, "total": len(items)}
+        else:
+            use_query_filter = not (seed and mode in {"questions", "long_tail", "related", "also_rank"})
+            listed = await explorer.list_keywords(
+                q=query if use_query_filter else None,
+                intent=intent,
+                market=market,
+                language=language,
+                device=device,
+                limit=10000,
+                offset=0,
+                **metric_filters,
+            )
+            items = [item for item in listed["items"] if matches_metric_filters(item, metric_filters)]
+            dataforseo_items = [
+                item
+                for item in (dataforseo_meta.get("items") or [])
+                if matches_metric_filters(item, metric_filters)
+                and (not intent or item.get("intent") == intent)
+            ]
+            items = _merge_keywords(
+                items,
+                dataforseo_items,
+                crawler_corpus if mode != "matching" else [],
+            )
         seed_tokens = set(expand_seed_tokens(seed) or content_tokens(seed) or tokenize(seed))
         distinctive = set(distinctive_seed_tokens(seed) or seed_tokens)
         crawler_keys = {
@@ -321,7 +393,7 @@ class KeywordResearchService:
             return str(item.get("id") or item.get("normalized_keyword") or "") in crawler_keys
 
         crawler_available = bool(crawler_meta.get("crawler_data_available")) if seed else True
-        if seed and not crawler_available and mode != "matching":
+        if seed and not crawler_available and mode not in {"matching", "people_also_talk"}:
             items = []
         elif mode == "matching":
             crawler_matching = [
@@ -380,6 +452,19 @@ class KeywordResearchService:
                     or _related_to_seed(item)
                 )
             ]
+        elif mode == "also_rank" and seed:
+            items = [
+                item
+                for item in (crawler_corpus or items)
+                if seed != _keyword_text(item) and _from_matched_pages(item)
+            ]
+        elif mode == "people_also_talk":
+            items = [
+                item
+                for item in items
+                if matches_metric_filters(item, metric_filters)
+                and (not intent or item.get("intent") == intent)
+            ]
         reverse = sort.startswith("-")
         key = sort[1:] if reverse else sort
         numeric_sort_fields = {
@@ -430,9 +515,10 @@ class KeywordResearchService:
                 "treat_null_as_zero": treat_null_as_zero,
             },
             "disclaimer": (
-                "Volume and CPC filters use stored measured values. "
-                "NULL volume or CPC is excluded unless treat_null_as_zero is selected. "
-                "Device-specific demand metrics stay unavailable without a measurement source."
+                "Volume, CPC, and Keyword Difficulty filters use stored measured values from "
+                "DataForSEO or Keyword Planner. NULL volume, CPC, or KD is excluded unless "
+                "treat_null_as_zero is selected. Device-specific demand metrics stay unavailable "
+                "without a measurement source."
             ),
             "requested_filters": {
                 "min_volume": min_volume,
@@ -454,14 +540,76 @@ class KeywordResearchService:
             payload["pages_indexed"] = crawler_meta.get("pages_indexed")
             payload["pages_matched"] = crawler_meta.get("pages_matched") or crawler_meta.get("pages_examined") or 0
             payload["crawler_data_available"] = bool(crawler_meta.get("crawler_data_available"))
-            if crawler_meta.get("message") and not items:
+            if dataforseo_configured() and dataforseo_meta.get("status") == "ok":
+                payload["volume_provider"] = "dataforseo"
+                if dataforseo_meta.get("message") and not dataforseo_meta.get("cached"):
+                    payload["message"] = dataforseo_meta.get("message")
+                if dataforseo_meta.get("disclaimer"):
+                    payload["disclaimer"] = dataforseo_meta.get("disclaimer")
+            elif crawler_meta.get("message") and not items:
                 payload["message"] = crawler_meta["message"]
             elif crawler_meta.get("disclaimer"):
                 payload["disclaimer"] = (
-                    "Matching, questions, long-tail, and related keywords use indexed crawler content. "
+                    "Matching terms, questions, also rank for, and related keywords use indexed crawler content. "
                     + str(crawler_meta.get("disclaimer"))
                 )
+            if mode == "also_rank" and not items:
+                payload["message"] = (
+                    crawler_meta.get("message")
+                    or "Also rank for lists other keywords found on indexed pages that mention this seed. "
+                    "No matching crawler pages yet."
+                )
+        if mode == "people_also_talk" and not items:
+            payload["message"] = (
+                "People also talk about uses Google People Also Ask. "
+                "This list stays empty when SERP is disconnected or Google returns no questions."
+            )
+            payload["disclaimer"] = payload["message"]
         return payload
+
+    async def _people_also_talk_items(
+        self,
+        *,
+        query: str,
+        market: str,
+        language: str,
+        device: str | None,
+        intent: str | None,
+        metric_filters: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        serp = await serp_analysis(
+            keyword=query,
+            market=market,
+            language=language,
+            device=device,
+        )
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for row in serp.get("related_questions") or []:
+            phrase = str(row.get("question") or "").strip()
+            normalized = normalize_keyword(phrase)
+            if not normalized or normalized in seen:
+                continue
+            seen.add(normalized)
+            intent_info = classify_intent(phrase)
+            item = {
+                "keyword": phrase,
+                "normalized_keyword": normalized,
+                "search_volume": None,
+                "cpc": None,
+                "clicks": None,
+                "traffic_potential": None,
+                "difficulty": None,
+                "intent": intent_info.get("intent"),
+                "source": "people_also_ask",
+                "serp_status": serp.get("serp_status") or "unavailable",
+            }
+            if not matches_metric_filters(item, metric_filters):
+                continue
+            if intent and item.get("intent") != intent:
+                continue
+            items.append(item)
+        return items
 
     async def create_rank_project(self, user_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         await self.ensure_ready()
@@ -626,45 +774,69 @@ class KeywordResearchService:
         location_info = await resolve_search_location(city=project.get("city"), country=project.get("country"))
         if ranking_source_available():
             stored = []
+            sources: list[str] = []
+            live_ok = 0
             for keyword in keywords:
-                try:
-                    payload = await search_google(
-                        keyword["keyword"],
-                        hl=project.get("language") or "en",
-                        gl=project.get("country") or "US",
-                        location=location_info.get("location") or location_for(city=project.get("city"), country=project.get("country")),
-                        device=project.get("device"),
-                        num=100,
-                    )
-                except SerpApiError as exc:
-                    raise Module01Error(str(exc)) from exc
-                if payload.get("status") != "available":
-                    raise Module01Error(payload.get("message") or "SERP lookup failed")
+                payload = await live_google_organic(
+                    keyword["keyword"],
+                    hl=project.get("language") or "en",
+                    gl=project.get("country") or "US",
+                    location=location_info.get("location") or location_for(city=project.get("city"), country=project.get("country")),
+                    device=project.get("device"),
+                    num=100,
+                    market=project.get("country") or "US",
+                )
                 organic = payload.get("organic_results") or []
+                provider = str(payload.get("provider") or "ranking_source")
+                available = payload.get("status") == "available"
+                if available:
+                    live_ok += 1
+                    sources.append(provider)
                 for domain in tracked_domains:
                     stored.append(
                         await store_domain_rank(
                             keyword=keyword,
                             domain=domain,
-                            match=find_domain_ranking(organic, domain),
-                            payload=payload,
-                            source="serpapi",
-                            missing_status="not_in_top_results",
+                            match=find_domain_ranking(organic, domain) if available else None,
+                            payload=payload if available else None,
+                            source=provider if available else "ranking_source_unavailable",
+                            missing_status="not_in_top_results" if available else "unavailable",
                         )
                     )
-            await self.evaluate_alerts(project_id)
-            message = "Live Google positions were collected from SerpAPI for the tracked site and competitors."
-            if location_info.get("warning"):
-                message = f"{message} {location_info['warning']}"
+            if live_ok:
+                await self.evaluate_alerts(project_id)
+                source_label = ", ".join(dict.fromkeys(sources)) or "live SERP"
+                message = (
+                    f"Live Google positions were collected from {source_label} "
+                    "for the tracked site and competitors."
+                )
+                if live_ok < len(keywords):
+                    message = (
+                        f"{message} {len(keywords) - live_ok} keyword(s) stayed unavailable "
+                        "and were not invented."
+                    )
+                if location_info.get("warning"):
+                    message = f"{message} {location_info['warning']}"
+                return {
+                    "status": "ok",
+                    "message": message,
+                    "checked": len(keywords),
+                    "results": stored,
+                    "source": sources[0] if sources else "live_serp",
+                    "competitors_checked": [item["domain"] for item in competitors],
+                    "location": location_info.get("location"),
+                    "location_warning": location_info.get("warning"),
+                }
             return {
-                "status": "ok",
-                "message": message,
+                "status": "unavailable",
+                "message": (
+                    payload.get("message")
+                    if keywords
+                    else "No authorized ranking source returned live Google positions. "
+                    "Positions were stored as unavailable and are not invented."
+                ),
                 "checked": len(keywords),
                 "results": stored,
-                "source": "serpapi",
-                "competitors_checked": [item["domain"] for item in competitors],
-                "location": location_info.get("location"),
-                "location_warning": location_info.get("warning"),
             }
         stored = []
         for keyword in keywords:
@@ -1018,6 +1190,62 @@ class KeywordResearchService:
         clusters = [{**cluster, "items": items_by_cluster.get(str(cluster["id"])) or []} for cluster in cluster_rows]
         return {**strategy, "clusters": clusters}
 
+    async def strategy_from_list(
+        self,
+        user_id: str,
+        list_id: str,
+        name: str | None = None,
+    ) -> dict[str, Any]:
+        detail = await self.list_detail(list_id, user_id)
+        keywords = [item for item in (detail.get("items") or []) if item.get("id")]
+        if not keywords:
+            raise Module01Error("Add keywords to the list before building a strategy")
+        prepared = []
+        for item in keywords:
+            prepared.append(
+                {
+                    **item,
+                    "score": item.get("difficulty") or 0,
+                    "intent": item.get("intent"),
+                }
+            )
+        clusters = cluster_keywords(prepared)
+        strategy_name = (name or "").strip() or f"{detail.get('name') or 'Keyword'} strategy"
+        strategy = await self.create_strategy(user_id, strategy_name)
+        created_clusters = []
+        for index, cluster in enumerate(clusters):
+            topic = generate_parent_topic(cluster)
+            topic_name = str(topic.get("topic") or cluster.get("label") or f"Topic {index + 1}")
+            members = cluster.get("keywords") or []
+            pillar = members[0] if members else {}
+            pillar_keyword = str(pillar.get("keyword") or topic_name)
+            stored_cluster = await self.repo.add_strategy_cluster(
+                strategy_id=strategy["id"],
+                name=topic_name,
+                pillar_keyword_id=pillar.get("id"),
+                suggested_pillar_page=f"/{pillar_keyword.lower().replace(' ', '-')}",
+            )
+            for member_index, member in enumerate(members):
+                keyword_id = member.get("id")
+                if not keyword_id:
+                    continue
+                keyword_text = str(member.get("keyword") or member.get("normalized_keyword") or "")
+                await self.repo.add_strategy_item(
+                    cluster_id=stored_cluster["id"],
+                    keyword_id=str(keyword_id),
+                    role="pillar" if member_index == 0 else "supporting",
+                    suggested_page=f"/{keyword_text.lower().replace(' ', '-')}" if keyword_text else None,
+                )
+            created_clusters.append(stored_cluster)
+        payload = await self.strategy_detail(strategy["id"], user_id)
+        payload["cluster_count"] = len(created_clusters)
+        payload["source_list_id"] = detail["id"]
+        payload["message"] = (
+            f"Built {len(created_clusters)} topic(s) from {len(keywords)} saved keyword(s). "
+            "Volume and CPC stay empty until Keyword Planner is connected."
+        )
+        return payload
+
     async def personal_kd(self, user_id: str | None, domain: str, keyword: str) -> dict[str, Any]:
         await self.ensure_ready()
         normalized_domain = normalize_domain(domain)
@@ -1025,10 +1253,16 @@ class KeywordResearchService:
         if not normalized_domain or not normalized_keyword:
             raise Module01Error("Domain and keyword are required")
         ranking = await self.latest_rank_observation(user_id, normalized_domain, normalized_keyword)
+        live_payload = None
+        if not ranking:
+            live_payload = await self._personal_kd_live_serp(normalized_keyword)
+            ranking = self._rank_from_live_serp(normalized_domain, live_payload)
+        organic_results = (live_payload or {}).get("organic_results") or []
         crawl = await self._ensure_personal_kd_pages(
             normalized_domain,
             normalized_keyword,
             ranking_url=(ranking or {}).get("ranking_url"),
+            organic_results=organic_results,
         )
         harvest = await harvest_links_from_stored_pages(domain=normalized_domain)
         recrawl = await self._ensure_personal_kd_links(
@@ -1038,7 +1272,11 @@ class KeywordResearchService:
         if recrawl:
             harvest = await harvest_links_from_stored_pages(domain=normalized_domain)
             crawl = recrawl if not crawl or not crawl.get("started") else {**crawl, "link_recrawl": recrawl}
-        inbound_crawl = await self._ensure_personal_kd_inbound_links(normalized_domain, normalized_keyword)
+        inbound_crawl = await self._ensure_personal_kd_inbound_links(
+            normalized_domain,
+            normalized_keyword,
+            organic_results=organic_results,
+        )
         if inbound_crawl:
             harvest = await harvest_links_from_stored_pages(domain=normalized_domain)
             crawl = inbound_crawl if not crawl or not crawl.get("started") else {**crawl, "inbound_crawl": inbound_crawl}
@@ -1055,6 +1293,27 @@ class KeywordResearchService:
             ranking_position=(ranking or {}).get("position"),
             ranking_status=(ranking or {}).get("position_status"),
         )
+        if ranking:
+            result.setdefault("site_inputs", {})["ranking_source"] = ranking.get("source") or "rank_tracker"
+        if dataforseo_configured():
+            try:
+                kd_lookup = await dataforseo_keyword_difficulty_lookup(
+                    [normalized_keyword],
+                    market="US",
+                )
+            except Exception:
+                kd_lookup = {}
+            kd_item = (kd_lookup.get("items") or [None])[0] if kd_lookup.get("status") == "available" else None
+            if kd_item and kd_item.get("difficulty") is not None:
+                result["general_kd"] = float(kd_item["difficulty"])
+                result["general_kd_status"] = "available"
+                result["general_kd_method"] = kd_item.get("difficulty_method")
+                result["general_kd_detail"] = {
+                    "difficulty": float(kd_item["difficulty"]),
+                    "difficulty_status": "available",
+                    "difficulty_method": kd_item.get("difficulty_method"),
+                    "disclaimer": kd_lookup.get("disclaimer"),
+                }
         saved = await self.repo.save_personal_kd(
             user_id=user_id,
             domain=normalized_domain,
@@ -1130,13 +1389,22 @@ class KeywordResearchService:
             }
         detected = detect_cannibalization(normalized, pages)
         ranking_lookup = await self.ranking_urls_for_domain(user_id, normalized)
+        live_serp = await self._live_serp_ranks_for_cannibal(normalized, detected)
         stored = []
         for case in detected:
             urls_payload = []
             ranked_urls = 0
+            live_hits = live_serp.get(normalize_keyword(case["normalized_keyword"])) or {}
             for item in case["urls"]:
                 page_url = canonical_ranking_url(item.get("url"))
                 rank = ranking_lookup.get((page_url, normalize_keyword(case["normalized_keyword"])))
+                live_hit = live_hits.get(page_url)
+                if live_hit and live_hit.get("position") is not None:
+                    rank = {
+                        "position": live_hit.get("position"),
+                        "position_status": "ranked",
+                        "source": live_hit.get("provider"),
+                    }
                 if rank:
                     ranked_urls += 1
                 urls_payload.append(
@@ -1146,10 +1414,26 @@ class KeywordResearchService:
                         "ranking_status": "unavailable" if not rank else rank.get("position_status") or "ranked",
                     }
                 )
+            extra_live = [
+                hit
+                for url_key, hit in live_hits.items()
+                if url_key not in {canonical_ranking_url(item.get("url")) for item in case["urls"]}
+            ]
             evidence = {
                 **case["evidence"],
                 "ranking_data": "available" if ranked_urls else "unavailable",
             }
+            if live_hits:
+                evidence["ranking_source"] = next(
+                    (hit.get("provider") for hit in live_hits.values() if hit.get("provider")),
+                    None,
+                )
+            if extra_live:
+                evidence["extra_ranking_urls"] = [
+                    {"url": hit.get("url"), "position": hit.get("position")}
+                    for hit in extra_live
+                    if hit.get("url")
+                ]
             record = await self.repo.upsert_cannibal_case(
                 user_id=user_id,
                 domain=normalized,
@@ -1185,6 +1469,16 @@ class KeywordResearchService:
             message = f"Checked {len(pages)} saved {page_word} for {normalized}. Found {len(stored)} cannibalization {case_word}."
         else:
             message = f"Checked {len(pages)} saved {page_word} for {normalized}. No cannibalization cases were found."
+        if ranking_source_available() and live_serp:
+            message = (
+                f"{message} Live Google positions were overlaid from "
+                "SerpAPI or DataForSEO when they were available."
+            )
+        elif ranking_source_available():
+            message = (
+                f"{message} A ranking source is connected, but live positions stayed unavailable "
+                "and were not invented."
+            )
         if len(pages) < 2:
             message = (
                 f"Only {len(pages)} saved {page_word} for {normalized}. "
@@ -1254,7 +1548,10 @@ class KeywordResearchService:
             "message": (
                 "Grid coordinates were stored. Click Check map rankings to fetch live Google Maps positions."
                 if maps_source_available()
-                else "Grid coordinates were stored. Rankings stay unavailable until SERP_API_KEY is set for Google Maps checks."
+                else (
+                    "Grid coordinates were stored. Rankings stay unavailable until SERP_API_KEY "
+                    "or DATAFORSEO_API_KEY is set for Google Maps checks."
+                )
             ),
         }
 
@@ -1395,38 +1692,40 @@ class KeywordResearchService:
             detail["checked"] = 0
             detail["ranked_cells"] = 0
             detail["message"] = (
-                "SERP_API_KEY is missing. Map ranks stay unavailable and are not invented. "
-                "Add your SerpApi key in backend/.env as SERP_API_KEY, then check again."
+                "No Maps ranking source is connected. Map ranks stay unavailable and are not invented. "
+                "Add SERP_API_KEY or DATAFORSEO_API_KEY in backend/.env, then check again."
             )
             return detail
 
         points = await self.repo.list_map_points(project_id)
         semaphore = asyncio.Semaphore(3)
 
-        async def check_point(point: dict[str, Any]) -> tuple[dict[str, Any], int | None, str]:
+        async def check_point(point: dict[str, Any]) -> tuple[dict[str, Any], int | None, str, str]:
             async with semaphore:
                 try:
-                    payload = await search_google_maps(
+                    payload = await live_google_maps(
                         selected,
                         latitude=float(point["latitude"]),
                         longitude=float(point["longitude"]),
                     )
-                except (SerpApiError, ValueError, TypeError):
-                    return point, None, "unavailable"
+                except (ValueError, TypeError):
+                    return point, None, "unavailable", "maps_source_unavailable"
+            provider = str(payload.get("provider") or "maps")
+            source = f"{provider}_google_maps"
             if payload.get("status") != "available":
-                return point, None, "unavailable"
+                return point, None, "unavailable", source
             match = find_maps_ranking(
                 payload.get("local_results") or [],
                 domain=domain,
                 business_name=business_name,
             )
             if match and match.get("position"):
-                return point, int(match["position"]), "ranked"
-            return point, None, "not_in_top_results"
+                return point, int(match["position"]), "ranked", source
+            return point, None, "not_in_top_results", source
 
         outcomes = await asyncio.gather(*[check_point(point) for point in points])
         stored = []
-        for point, position, status in outcomes:
+        for point, position, status, source in outcomes:
             stored.append(
                 await self.repo.add_map_result(
                     project_id=project_id,
@@ -1434,7 +1733,7 @@ class KeywordResearchService:
                     keyword=selected,
                     position=position,
                     position_status=status,
-                    source="serpapi_google_maps",
+                    source=source,
                 )
             )
         detail = await self.map_detail(project_id, user_id, keyword=selected)
@@ -1458,6 +1757,77 @@ class KeywordResearchService:
             "connected": gsc_source_available(),
             "properties": await self.repo.list_gsc_properties(user_id),
             "integration": integration_status()["providers"]["google_search_console"],
+        }
+
+    async def _gsc_clicks_for_keyword(self, keyword: str | None) -> int | None:
+        key = normalize_keyword(str(keyword or ""))
+        if not key:
+            return None
+        total = 0
+        found = False
+        for row in await self.repo.list_gsc_query_rows():
+            if normalize_keyword(str(row.get("query") or "")) != key:
+                continue
+            if row.get("page"):
+                continue
+            found = True
+            total += int(row.get("clicks") or 0)
+        return total if found else None
+
+    async def refresh_gsc_metrics(
+        self,
+        property_id: str,
+        user_id: str,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> dict[str, Any]:
+        from modules.module_01_keyword_research.shared_services.google_search_console import (
+            GoogleSearchConsoleApiError,
+            fetch_gsc_performance_rows,
+            gsc_configured,
+        )
+
+        property_row = await self.require_gsc_property(property_id, user_id)
+        if not gsc_configured():
+            return {
+                "status": "unavailable",
+                "imported": 0,
+                "report": await self.gsc_reports(property_id, user_id, start=start, end=end),
+                "message": (
+                    "Search Console credentials are missing. GSC rows stay unavailable and are not invented. "
+                    "Add GSC_CLIENT_ID, GSC_CLIENT_SECRET, and GSC_REFRESH_TOKEN in backend/.env."
+                ),
+            }
+        try:
+            payload = await fetch_gsc_performance_rows(
+                str(property_row.get("property_url") or ""),
+                start=start,
+                end=end,
+            )
+        except GoogleSearchConsoleApiError as exc:
+            raise Module01Error(str(exc)) from exc
+        if payload.get("status") != "available":
+            return {
+                "status": payload.get("status") or "unavailable",
+                "imported": 0,
+                "report": await self.gsc_reports(property_id, user_id, start=start, end=end),
+                "message": payload.get("message"),
+            }
+        stored = await self.repo.replace_gsc_rows(
+            property_id,
+            "google_search_console_api",
+            payload.get("rows") or [],
+        )
+        if payload.get("totals"):
+            await self.repo.save_gsc_totals(property_id, payload["totals"])
+        await self.repo.upsert_gsc_property(user_id, str(property_row.get("property_url")), "connected")
+        report = await self.gsc_reports(property_id, user_id, start=start, end=end, totals=payload.get("totals"))
+        return {
+            "status": "available",
+            "imported": len(stored),
+            "date_range": payload.get("date_range"),
+            "report": report,
+            "message": payload.get("message"),
         }
 
     async def analyze_gsc_rows(self, rows: list[dict[str, Any]], totals: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1865,8 +2235,42 @@ class KeywordResearchService:
                 "position_status": row.get("position_status") or ("ranked" if position is not None else "not_in_top_results"),
                 "ranking_url": row.get("ranking_url"),
                 "project_domain": project_domain,
+                "source": "rank_tracker",
             }
         return None
+
+    async def _personal_kd_live_serp(self, keyword: str) -> dict[str, Any] | None:
+        if not ranking_source_available():
+            return None
+        try:
+            payload = await live_google_organic(keyword, num=100)
+        except ValueError:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        return payload
+
+    def _rank_from_live_serp(self, domain: str, payload: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not payload or payload.get("status") != "available":
+            return None
+        organic = payload.get("organic_results") or []
+        if not organic:
+            return None
+        match = find_domain_ranking(organic, domain)
+        provider = str(payload.get("provider") or "live_serp")
+        if match and match.get("position") is not None:
+            return {
+                "position": int(match["position"]),
+                "position_status": "ranked",
+                "ranking_url": match.get("url"),
+                "source": provider,
+            }
+        return {
+            "position": None,
+            "position_status": "not_in_top_results",
+            "ranking_url": None,
+            "source": provider,
+        }
 
     async def latest_rank_position(self, user_id: str | None, domain: str, keyword: str) -> int | None:
         observation = await self.latest_rank_observation(user_id, domain, keyword)
@@ -1880,6 +2284,7 @@ class KeywordResearchService:
         keyword: str,
         *,
         ranking_url: str | None = None,
+        organic_results: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         if not auto_crawl_enabled():
             return None
@@ -1905,7 +2310,7 @@ class KeywordResearchService:
             if ranking_url:
                 urls.append(str(ranking_url))
         if needs_query_pages:
-            serp_urls = await self._personal_kd_query_urls(keyword)
+            serp_urls = await self._personal_kd_query_urls(keyword, organic_results=organic_results)
             urls.extend(serp_urls)
             if ranking_url:
                 urls.append(str(ranking_url))
@@ -1962,7 +2367,13 @@ class KeywordResearchService:
             return None
         return await crawl_seed_urls(unique_urls[:5], wait_seconds=45.0)
 
-    async def _ensure_personal_kd_inbound_links(self, domain: str, keyword: str) -> dict[str, Any] | None:
+    async def _ensure_personal_kd_inbound_links(
+        self,
+        domain: str,
+        keyword: str,
+        *,
+        organic_results: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
         if not auto_crawl_enabled():
             return None
         adapter = get_crawler_adapter()
@@ -1975,7 +2386,7 @@ class KeywordResearchService:
         ]
         if inbound:
             return None
-        urls = await self._personal_kd_query_urls(keyword)
+        urls = await self._personal_kd_query_urls(keyword, organic_results=organic_results)
         if not urls:
             return None
         pages = await adapter.load_pages()
@@ -1994,17 +2405,67 @@ class KeywordResearchService:
             return None
         return await crawl_seed_urls(missing, wait_seconds=45.0)
 
-    async def _personal_kd_query_urls(self, keyword: str) -> list[str]:
+    async def _live_serp_ranks_for_cannibal(
+        self,
+        domain: str,
+        detected: list[dict[str, Any]],
+        *,
+        limit: int = 8,
+    ) -> dict[str, dict[str, dict[str, Any]]]:
+        """Overlay live Google positions onto crawler cannibalization cases. Never invents ranks."""
+        lookup: dict[str, dict[str, dict[str, Any]]] = {}
+        if not ranking_source_available() or not detected:
+            return lookup
+        seen: set[str] = set()
+        keywords: list[str] = []
+        for case in detected:
+            key = normalize_keyword(case.get("normalized_keyword") or case.get("keyword"))
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            keywords.append(str(case.get("keyword") or key))
+            if len(keywords) >= limit:
+                break
+        for keyword in keywords:
+            payload = await live_google_organic(keyword, num=20, market="US")
+            organic = payload.get("organic_results") or []
+            if payload.get("status") != "available" or not organic:
+                continue
+            hits = find_all_domain_rankings(organic, domain)
+            if not hits:
+                continue
+            by_url: dict[str, dict[str, Any]] = {}
+            for hit in hits:
+                url_key = canonical_ranking_url(hit.get("url"))
+                if not url_key:
+                    continue
+                by_url[url_key] = {
+                    "url": hit.get("url"),
+                    "position": hit.get("position"),
+                    "provider": payload.get("provider"),
+                }
+            if by_url:
+                lookup[normalize_keyword(keyword)] = by_url
+        return lookup
+
+    async def _personal_kd_query_urls(
+        self,
+        keyword: str,
+        *,
+        organic_results: list[dict[str, Any]] | None = None,
+    ) -> list[str]:
         urls: list[str] = []
-        if ranking_source_available():
+        rows = list(organic_results or [])
+        if not rows and ranking_source_available():
             try:
-                payload = await search_google(keyword, num=10)
-            except (SerpApiError, ValueError):
+                payload = await live_google_organic(keyword, num=10)
+            except ValueError:
                 payload = {}
-            for row in payload.get("organic_results") or []:
-                url = str((row or {}).get("url") or "").strip()
-                if url:
-                    urls.append(url)
+            rows = list(payload.get("organic_results") or [])
+        for row in rows:
+            url = str((row or {}).get("url") or "").strip()
+            if url:
+                urls.append(url)
         if len(urls) < 5:
             try:
                 urls.extend(await find_keyword_urls(keyword, limit=5))

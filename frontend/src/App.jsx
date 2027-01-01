@@ -103,6 +103,13 @@ function Metric({ label, value }) {
   )
 }
 
+function parseLocation() {
+  const next = window.location.hash.replace('#', '')
+  if (MODULES.m2.views.some(([id]) => id === next)) return { moduleId: 'm2', view: next }
+  if (MODULES.m1.views.some(([id]) => id === next)) return { moduleId: 'm1', view: next }
+  return { moduleId: 'm1', view: 'explorer' }
+}
+
 function ModulePlaceholder({ title, items }) {
   return (
     <section className="kr-card">
@@ -116,13 +123,10 @@ function ModulePlaceholder({ title, items }) {
 }
 
 export default function App() {
-  const [moduleId, setModuleId] = useState('m1')
+  const [moduleId, setModuleId] = useState(() => parseLocation().moduleId)
   const moduleDef = MODULES[moduleId]
-  const [view, setView] = useState(() => {
-    const initial = window.location.hash.replace('#', '')
-    return NAV.some(([id]) => id === initial) ? initial : 'explorer'
-  })
-  const [seen, setSeen] = useState(() => new Set(['explorer', window.location.hash.replace('#', '')]))
+  const [view, setView] = useState(() => parseLocation().view)
+  const [seen, setSeen] = useState(() => new Set([parseLocation().view]))
   const [integrations, setIntegrations] = useState(null)
   const [error, setError] = useState('')
 
@@ -146,17 +150,15 @@ export default function App() {
   }, [view, moduleDef])
 
   useEffect(() => {
-    if (moduleId !== 'm1') return
     const onHash = () => {
-      const next = window.location.hash.replace('#', '')
-      if (NAV.some(([id]) => id === next)) {
-        setView(next)
-        setSeen((current) => new Set(current).add(next))
-      }
+      const next = parseLocation()
+      setModuleId(next.moduleId)
+      setView(next.view)
+      setSeen((current) => new Set(current).add(next.view))
     }
     window.addEventListener('hashchange', onHash)
     return () => window.removeEventListener('hashchange', onHash)
-  }, [moduleId])
+  }, [])
 
   const selectView = useCallback((id) => {
     setView(id)
@@ -166,6 +168,7 @@ export default function App() {
       next.add(id)
       return next
     })
+    if (window.location.hash.replace('#', '') !== id) window.location.hash = id
   }, [])
 
   const selectModule = useCallback((nextModule) => {
@@ -175,6 +178,9 @@ export default function App() {
     setView(next.defaultView)
     setSeen(new Set([next.defaultView]))
     setError('')
+    if (window.location.hash.replace('#', '') !== next.defaultView) {
+      window.location.hash = next.defaultView
+    }
   }, [])
 
   const activeViews = moduleDef.views
@@ -198,7 +204,7 @@ export default function App() {
               {error && <p className="kr-error">{error}</p>}
               {integrations && (
                 <p className="kr-muted">
-                  External sources: GSC {integrations.providers.google_search_console.status}, GA {integrations.providers.google_analytics.status}, SERP {integrations.providers.serp_rankings.status}, Maps {integrations.providers.google_maps_rankings.status}, Keyword Planner {integrations.providers.google_keyword_planner.status}, AI {integrations.providers.ai_search_monitoring.status}. Unavailable metrics stay empty.
+                  External sources: GSC {integrations.providers.google_search_console.status}, GA {integrations.providers.google_analytics.status}, SERP {integrations.providers.serp_rankings.status}, Maps {integrations.providers.google_maps_rankings.status}, Keyword Planner {integrations.providers.google_keyword_planner.status}, DataForSEO {integrations.providers.dataforseo_keyword_volume?.status || 'disconnected'}, AI {integrations.providers.ai_search_monitoring.status}. Unavailable metrics stay empty.
                 </p>
               )}
             </div>
@@ -251,6 +257,19 @@ function numericMatch(value, minimum, maximum, treatNullAsZero) {
   return true
 }
 
+const KEYWORD_IDEA_TABS = [
+  ['matching', 'Matching terms'],
+  ['questions', 'Questions'],
+  ['also_rank', 'Also rank for'],
+  ['people_also_talk', 'People also talk about'],
+]
+
+function csvCell(value) {
+  const text = value == null ? '' : String(value)
+  if (/[",\n]/.test(text)) return `"${text.replaceAll('"', '""')}"`
+  return text
+}
+
 function filterAndSortRows(rows, filters) {
   const filtered = (rows || []).filter((row) => {
     if (filters.intent && row.intent !== filters.intent) return false
@@ -288,9 +307,11 @@ function filterAndSortRows(rows, filters) {
 
 const Explorer = memo(function Explorer({ integrations }) {
   const plannerConnected = integrations?.providers?.google_keyword_planner?.status === 'connected'
+  const dataforseoConnected = integrations?.providers?.dataforseo_keyword_volume?.status === 'connected'
+  const volumeConnected = plannerConnected || dataforseoConnected
   const [domain, setDomain] = useState('')
   const [seed, setSeed] = useState('')
-  const [market, setMarket] = useState('default')
+  const [market, setMarket] = useState('US')
   const [intent, setIntent] = useState('')
   const [minKd, setMinKd] = useState('')
   const [maxKd, setMaxKd] = useState('')
@@ -304,7 +325,7 @@ const Explorer = memo(function Explorer({ integrations }) {
   const [discoveryRows, setDiscoveryRows] = useState([])
   const [total, setTotal] = useState(0)
   const [offset, setOffset] = useState(0)
-  const [resultMode, setResultMode] = useState('saved')
+  const [resultMode, setResultMode] = useState('idle')
   const [magicMode, setMagicMode] = useState('matching')
   const [sort, setSort] = useState('keyword')
   const [overview, setOverview] = useState(null)
@@ -406,6 +427,7 @@ const Explorer = memo(function Explorer({ integrations }) {
   }
 
   const [fetchingVolume, setFetchingVolume] = useState(false)
+  const [fetchingDataForSeo, setFetchingDataForSeo] = useState(false)
   async function fetchVolume() {
     setFetchingVolume(true)
     setError('')
@@ -420,6 +442,35 @@ const Explorer = memo(function Explorer({ integrations }) {
       setError(err.message)
     } finally {
       setFetchingVolume(false)
+    }
+  }
+  async function fetchDataForSeoVolume() {
+    const keyword = seed.trim()
+    if (!keyword) {
+      setError('Type one keyword in Explorer first, then fetch DataForSEO volume.')
+      return
+    }
+    setFetchingDataForSeo(true)
+    setError('')
+    try {
+      const saved = await api('/api/module-01/keywords', {
+        method: 'POST',
+        body: JSON.stringify({ keyword, market, language: 'en' }),
+      })
+      const data = await api('/api/module-01/keywords/metrics/refresh-dataforseo', {
+        method: 'POST',
+        body: JSON.stringify({ keyword_ids: saved.id ? [saved.id] : undefined, limit: 1 }),
+      })
+      if (data.status !== 'ok') {
+        setError(data.message || 'DataForSEO volume is unavailable. Values are not invented.')
+      }
+      await loadSaved(0)
+      setMessage(data.message || data.disclaimer || '')
+      if (saved.id) openOverview(saved.id)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setFetchingDataForSeo(false)
     }
   }
   useEffect(() => {
@@ -532,11 +583,15 @@ const Explorer = memo(function Explorer({ integrations }) {
       setError(invalid)
       return
     }
+    if (!seed.trim()) {
+      setError('Enter a keyword, for example iPhone 17.')
+      return
+    }
     setLoading(true)
     setError('')
     try {
       const params = explorerParams(nextOffset)
-      if (seed) params.set('q', seed)
+      params.set('q', seed.trim())
       params.set('mode', mode)
       params.set('sort', sort)
       const data = await api(`/api/module-01/magic-tool?${params}`)
@@ -550,16 +605,70 @@ const Explorer = memo(function Explorer({ integrations }) {
       setMagicMode(mode)
       setResultMode('magic')
       setDiagnostics({
-        status: data.crawler_data_available ? 'ok' : 'no_crawler_data',
+        status: data.crawler_data_available ? 'ok' : data.seed ? 'ok' : 'no_crawler_data',
         pages: data.pages_matched,
         indexed: data.pages_indexed,
       })
       setMessage(data.message || data.disclaimer || '')
+      if (mode === 'matching' && nextOffset === 0) {
+        const seedRow = data.seed_keyword || items.find((item) => item.normalized_keyword === seed.trim().toLowerCase())
+        if (seedRow?.id) openOverview(seedRow.id)
+      }
     } catch (err) {
       setError(err.message)
     } finally {
       setLoading(false)
     }
+  }
+
+  async function explore(event) {
+    event?.preventDefault()
+    await magic('matching', 0)
+  }
+
+  function exportResults() {
+    if (!rows.length) {
+      setError('Explore a keyword first, then export the idea list.')
+      return
+    }
+    const csv = [
+      ['Keyword', 'Intent', 'KD', 'Volume', 'CPC'].join(','),
+      ...rows.map((row) => [
+        csvCell(row.keyword),
+        csvCell(row.intent || ''),
+        csvCell(row.difficulty ?? ''),
+        csvCell(row.search_volume ?? ''),
+        csvCell(row.cpc ?? ''),
+      ].join(',')),
+    ].join('\n')
+    const blob = new Blob([csv], { type: 'text/csv' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `${(seed || 'keywords').replace(/\s+/g, '-')}-keyword-ideas.csv`
+    link.click()
+    URL.revokeObjectURL(url)
+    setMessage(
+      volumeConnected
+        ? `Exported ${rows.length} keyword idea(s). Volume and CPC come from DataForSEO or Keyword Planner when measured.`
+        : `Exported ${rows.length} keyword idea(s). Volume and CPC stay blank until DataForSEO or Keyword Planner is connected.`
+    )
+  }
+
+  function showFilteredResults() {
+    if (resultMode === 'magic') {
+      magic(magicMode, 0)
+      return
+    }
+    if (resultMode === 'discovery') {
+      const source = bucket !== 'all' && discoveryBuckets ? (discoveryBuckets[bucket] || []) : discoveryRows
+      const visible = filterAndSortRows(source, currentFilters())
+      setRows(visible)
+      setTotal(visible.length)
+      setOffset(0)
+      return
+    }
+    loadSaved(0)
   }
 
   async function openOverview(id) {
@@ -585,10 +694,7 @@ const Explorer = memo(function Explorer({ integrations }) {
         return
       }
     }
-    if (resultMode === 'magic') {
-      magic(magicMode, offset)
-      return
-    }
+    if (resultMode === 'idle' || resultMode === 'magic') return
     if (resultMode === 'discovery') {
       const source = bucket !== 'all' && discoveryBuckets ? (discoveryBuckets[bucket] || []) : discoveryRows
       const visible = filterAndSortRows(source, currentFilters())
@@ -602,13 +708,79 @@ const Explorer = memo(function Explorer({ integrations }) {
   return (
     <section className="kr-card">
       <h2>Keywords Explorer</h2>
-      <form className="kr-row" onSubmit={discoverDomain}>
-        <input value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="Domain" />
-        <select value={market} onChange={(e) => setMarket(e.target.value)}>
-          <option value="default">Default market</option>
-          <option value="US">United States</option>
-          <option value="GB">United Kingdom</option>
-        </select>
+      <p className="kr-lead">Type a seed keyword, open its overview, then filter Matching terms, Questions, Also rank for, and People also talk about. Click a keyword to inspect SERP. Explore pulls keyword ideas, volume, and CPC from DataForSEO when it is connected.</p>
+      <form className="kr-simple" onSubmit={explore}>
+        <label className="kr-field">
+          <span>Keyword</span>
+          <input value={seed} onChange={(e) => setSeed(e.target.value)} placeholder="iPhone 17" />
+        </label>
+        <label className="kr-field">
+          <span>Country</span>
+          <select value={market} onChange={(e) => setMarket(e.target.value)}>
+            <option value="default">Default market</option>
+            <option value="US">United States</option>
+            <option value="GB">United Kingdom</option>
+          </select>
+        </label>
+        <button className="btn pri" type="submit" disabled={loading}>{loading ? 'Exploring…' : 'Explore'}</button>
+      </form>
+      <p className="kr-muted" style={{ marginTop: -8 }}>Same flow as Ahrefs Keyword Explorer: seed first, then keyword ideas.</p>
+      {error && <p className="kr-error">{error}</p>}
+      {message && <div className="kr-banner">{message}</div>}
+      {overview && (
+        <div className="kr-overview">
+          <div className="kr-overview-head">
+            <h3>{overview.keyword}</h3>
+            <StatusPill value={overview.intent || 'unavailable'} />
+          </div>
+          <div className="kr-metrics">
+            <Metric label="Volume" value={overview.search_volume ?? '—'} />
+            <Metric label="Keyword difficulty" value={overview.difficulty ?? '—'} />
+            <Metric label="CPC" value={overview.cpc ?? '—'} />
+            <Metric label="Clicks" value={overview.clicks ?? '—'} />
+          </div>
+          <p className="kr-muted">{overview.disclaimer}</p>
+          <p className="kr-muted">
+            Volume trend: {(overview.search_volume_trend || []).length
+              ? `${overview.search_volume_trend.length} stored observation(s). Forecast stays empty without monthly history from DataForSEO or Keyword Planner.`
+              : 'no historical observations. Forecast stays empty until DataForSEO or Keyword Planner returns history.'}
+          </p>
+          <div className="kr-serp">
+            <h4>SERP overview</h4>
+            <p className="kr-muted">
+              Status: {overview.serp?.status || 'unavailable'}
+              {(overview.serp?.features || []).length ? ` · Features: ${overview.serp.features.join(', ')}` : ''}
+            </p>
+            {(overview.serp?.results || []).length ? (
+              <ol className="kr-serp-list">
+                {overview.serp.results.slice(0, 10).map((result) => (
+                  <li key={`${result.position}-${result.url}`}>
+                    <strong>{result.position}. {result.title || result.domain || 'Untitled'}</strong>
+                    <div className="kr-muted">{result.domain || result.displayed_link || result.url}</div>
+                    {result.snippet && <div className="kr-muted">{result.snippet}</div>}
+                  </li>
+                ))}
+              </ol>
+            ) : (
+              <p className="kr-muted">{overview.serp?.disclaimer || overview.serp?.message || 'No live ranking pages yet. SERP stays empty until the ranking source is connected.'}</p>
+            )}
+            {(overview.serp?.related_questions || []).length > 0 && (
+              <p className="kr-muted">People also ask: {overview.serp.related_questions.map((item) => item.question).filter(Boolean).join(' · ')}</p>
+            )}
+          </div>
+        </div>
+      )}
+      <h3>Keyword ideas</h3>
+      <div className="kr-row">
+        {KEYWORD_IDEA_TABS.map(([id, label]) => (
+          <button key={id} className={`btn${magicMode === id && resultMode === 'magic' ? ' pri' : ''}`} type="button" onClick={() => magic(id)} disabled={loading}>
+            {label}
+          </button>
+        ))}
+        <button className="btn" type="button" onClick={exportResults} disabled={!rows.length}>Export</button>
+        <button className="btn" type="button" onClick={() => loadSaved(0)}>Saved keywords</button>
+      </div>
+      <form className="kr-row" onSubmit={(event) => { event.preventDefault(); showFilteredResults() }}>
         <select value={intent} onChange={(e) => setIntent(e.target.value)}>
           <option value="">Any intent</option>
           <option value="informational">Informational</option>
@@ -622,26 +794,6 @@ const Explorer = memo(function Explorer({ integrations }) {
         <input value={maxVolume} onChange={(e) => setMaxVolume(e.target.value)} placeholder="Max volume" />
         <input value={minCpc} onChange={(e) => setMinCpc(e.target.value)} placeholder="Min CPC" />
         <input value={maxCpc} onChange={(e) => setMaxCpc(e.target.value)} placeholder="Max CPC" />
-        <select value={device} onChange={(e) => setDevice(e.target.value)}>
-          <option value="">Any device</option>
-          <option value="desktop">Desktop</option>
-          <option value="mobile">Mobile</option>
-        </select>
-        <label>
-          <input type="checkbox" checked={treatNullAsZero} onChange={(e) => setTreatNullAsZero(e.target.checked)} />
-          Treat unavailable volume/CPC as zero
-        </label>
-        <button className="btn pri" type="submit">Discover from domain</button>
-        <button className="btn" type="button" onClick={refreshSaved}>Refresh saved keywords</button>
-        <button className="btn" type="button" onClick={fetchVolume} disabled={fetchingVolume}>{fetchingVolume ? 'Fetching volume/CPC…' : 'Fetch volume & CPC (Google Ads)'}</button>
-      </form>
-      <form className="kr-row" onSubmit={discoverSeed}>
-        <input value={seed} onChange={(e) => setSeed(e.target.value)} placeholder="Seed keyword" />
-        <button className="btn pri" type="submit">Discover from seed</button>
-        <button className="btn" type="button" onClick={() => magic('matching')}>Matching</button>
-        <button className="btn" type="button" onClick={() => magic('questions')}>Questions</button>
-        <button className="btn" type="button" onClick={() => magic('long_tail')}>Long-tail</button>
-        <button className="btn" type="button" onClick={() => magic('related')}>Related</button>
         <select value={sort} onChange={(e) => setSort(e.target.value)}>
           <option value="keyword">Sort A-Z</option>
           <option value="-keyword">Sort Z-A</option>
@@ -653,10 +805,10 @@ const Explorer = memo(function Explorer({ integrations }) {
           <option value="cpc">Lowest CPC</option>
           <option value="-relevance">Highest relevance</option>
         </select>
+        <button className="btn pri" type="submit" disabled={loading}>Show results</button>
       </form>
       {device && <div className="kr-banner">Device-specific volume and CPC stay unavailable. The {device} filter does not invent device metrics.</div>}
-      {message && <div className="kr-banner">{message}</div>}
-      {diagnostics && (
+      {diagnostics && resultMode === 'discovery' && (
         <div className="kr-banner">
           Status: {diagnostics.status || 'unknown'}
           {diagnostics.pages != null ? ` · Pages: ${diagnostics.pages}` : ''}
@@ -673,7 +825,7 @@ const Explorer = memo(function Explorer({ integrations }) {
         <div className="kr-row">
           {[
             ['all', 'All discovered'],
-            ['matching', 'Matching'],
+            ['matching', 'Matching terms'],
             ['questions', 'Questions'],
             ['long_tail', 'Long-tail'],
             ['related', 'Related'],
@@ -684,39 +836,35 @@ const Explorer = memo(function Explorer({ integrations }) {
           ))}
         </div>
       )}
-      {diagnostics?.pageKeywords?.length > 0 && (
-        <div className="kr-muted" style={{ marginBottom: 12 }}>
-          {diagnostics.pageKeywords.slice(0, 5).map((page) => (
-            <div key={page.url}>{page.url}: {(page.keywords || []).join(', ')}</div>
-          ))}
-        </div>
-      )}
       <div className="kr-banner">
-        <strong>How to read this table:</strong> Intent and Internal KD are calculated from indexed crawler content.
-        {plannerConnected
-          ? 'Volume and CPC come from Google Ads Keyword Planner. Clicks, traffic potential, and SERP stay as — until those sources are connected. Parent topic appears after clustering.'
-          : 'Volume, CPC, Clicks, Traffic potential and SERP stay as — until an authorized keyword-metrics / SERP source is connected. Keyword Planner needs the Google Ads developer token, customer ID, and OAuth credentials in backend/.env. Parent topic appears after clustering.'}
+        Intent comes from indexed crawler content.
+        {dataforseoConnected
+          ? ' Keyword ideas, volume, CPC, and Keyword Difficulty come from DataForSEO when you click Explore.'
+          : plannerConnected
+            ? ' Volume and CPC come from Google Ads Keyword Planner. KD stays internal until DataForSEO is connected.'
+            : ' Volume, CPC, and KD stay unavailable until DataForSEO is connected.'}
+        {' '}Click a keyword to open its overview and SERP. People also talk about uses Google People Also Ask when SERP is connected.
       </div>
-      <Status loading={loading} error={error} empty={!rows.length ? (message || 'No keywords yet. Discover a domain or seed. Discovery uses existing crawler data only.') : ''}>
+      <Status loading={loading} error="" empty={!rows.length ? (message || 'Enter a seed keyword and click Explore.') : ''}>
         <div className="kr-table-wrap">
         <table className="kr-table">
           <thead>
             <tr>
-              <th>Keyword</th><th>Intent</th><th>Internal KD</th><th>Volume</th><th>CPC</th><th>Clicks</th><th>Traffic potential</th><th>Parent topic</th><th>SERP</th>
+              <th>Keyword</th><th>Intent</th><th>KD</th><th>Volume</th><th>CPC</th>
             </tr>
           </thead>
           <tbody>
             {rows.map((row) => (
               <tr key={row.id || row.normalized_keyword}>
-                <td><button className="kr-link" type="button" onClick={() => openOverview(row.id)}><strong>{row.keyword}</strong></button></td>
+                <td>
+                  {row.id
+                    ? <button className="kr-link" type="button" onClick={() => openOverview(row.id)}><strong>{row.keyword}</strong></button>
+                    : <strong>{row.keyword}</strong>}
+                </td>
                 <td><StatusPill value={row.intent || 'unavailable'} /></td>
                 <td>{row.difficulty ?? '—'}</td>
-                <td title="Requires an authorized keyword-metrics source">{row.search_volume ?? '—'}</td>
-                <td title="Requires an authorized keyword-metrics source">{row.cpc ?? '—'}</td>
-                <td title="Requires an authorized demand / GSC source">{row.clicks ?? '—'}</td>
-                <td title="Derived from SERP keyword volumes once connected">{row.traffic_potential ?? '—'}</td>
-                <td>{row.parent_topic || '—'}</td>
-                <td><StatusPill value={row.serp_status || 'unavailable'} /></td>
+                <td title={volumeConnected ? 'Measured volume' : 'Requires DataForSEO or Keyword Planner'}>{row.search_volume ?? '—'}</td>
+                <td title={volumeConnected ? 'Measured CPC' : 'Requires DataForSEO or Keyword Planner'}>{row.cpc ?? '—'}</td>
               </tr>
             ))}
           </tbody>
@@ -724,21 +872,53 @@ const Explorer = memo(function Explorer({ integrations }) {
         </div>
         {total > pageSize && (
           <div className="kr-row">
-            <button className="btn" type="button" disabled={offset <= 0} onClick={() => setOffset(Math.max(0, offset - pageSize))}>Previous</button>
+            <button
+              className="btn"
+              type="button"
+              disabled={offset <= 0}
+              onClick={() => (resultMode === 'magic' ? magic(magicMode, Math.max(0, offset - pageSize)) : setOffset(Math.max(0, offset - pageSize)))}
+            >
+              Previous
+            </button>
             <span className="kr-muted">{offset + 1}-{Math.min(offset + rows.length, total)} of {total}</span>
-            <button className="btn" type="button" disabled={offset + pageSize >= total} onClick={() => setOffset(offset + pageSize)}>Next</button>
+            <button
+              className="btn"
+              type="button"
+              disabled={offset + pageSize >= total}
+              onClick={() => (resultMode === 'magic' ? magic(magicMode, offset + pageSize) : setOffset(offset + pageSize))}
+            >
+              Next
+            </button>
           </div>
         )}
       </Status>
-      {overview && (
-        <div className="kr-banner">
-          <strong>{overview.keyword}</strong>
-          <p>{overview.disclaimer}</p>
-          <p>Related: {(overview.related || []).map((item) => item.keyword).join(', ') || 'none from crawler data'}</p>
-          <p>Volume trend: {(overview.search_volume_trend || []).length ? overview.search_volume_trend.length : 'no historical observations'}</p>
-          <p>SERP: {overview.serp?.status || 'unavailable'}</p>
-        </div>
-      )}
+      <details className="kr-details">
+        <summary>More sources: domain crawl, saved keywords, Ads volume</summary>
+        <form className="kr-row" onSubmit={discoverDomain}>
+          <input value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="Domain" />
+          <select value={device} onChange={(e) => setDevice(e.target.value)}>
+            <option value="">Any device</option>
+            <option value="desktop">Desktop</option>
+            <option value="mobile">Mobile</option>
+          </select>
+          <label>
+            <input type="checkbox" checked={treatNullAsZero} onChange={(e) => setTreatNullAsZero(e.target.checked)} />
+            Treat unavailable volume/CPC as zero
+          </label>
+          <button className="btn pri" type="submit">Discover from domain</button>
+          <button className="btn" type="button" onClick={discoverSeed}>Discover from seed</button>
+          <button className="btn" type="button" onClick={refreshSaved}>Refresh saved keywords</button>
+          <button className="btn" type="button" onClick={fetchVolume} disabled={fetchingVolume}>{fetchingVolume ? 'Fetching volume/CPC…' : 'Fetch volume & CPC (Google Ads)'}</button>
+          <button className="btn" type="button" onClick={fetchDataForSeoVolume} disabled={fetchingDataForSeo}>{fetchingDataForSeo ? 'Fetching DataForSEO…' : 'Fetch volume & CPC (DataForSEO)'}</button>
+        </form>
+        {diagnostics?.pageKeywords?.length > 0 && (
+          <div className="kr-muted">
+            {diagnostics.pageKeywords.slice(0, 5).map((page) => (
+              <div key={page.url}>{page.url}: {(page.keywords || []).join(', ')}</div>
+            ))}
+          </div>
+        )}
+      </details>
     </section>
   )
 })
@@ -1187,7 +1367,7 @@ const RankTracker = memo(function RankTracker({ integrations }) {
   return (
     <section className="kr-card">
       <h2>Rank Tracker</h2>
-      <p className="kr-lead">Track Google positions for your website and competitors. Enter a website and keyword, then click Check rank. One Google search is used per keyword, and every tracked domain is looked up in those same results.</p>
+      <p className="kr-lead">Track Google positions for your website and competitors. Enter a website and keyword, then click Check rank. One Google search is used per keyword, and every tracked domain is looked up in those same results. Positions come from SerpAPI first, then DataForSEO Google organic when it is connected.</p>
       <div className="kr-banner">
         Your website is saved so Rank Tracker knows which domain to look for in Google top 100. Competitor websites are matched in the same search results. Positions are never invented.
       </div>
@@ -1317,7 +1497,7 @@ const RankTracker = memo(function RankTracker({ integrations }) {
             {(reports.empty || !(reports.current_ranking_report || []).length) && (
               <div className="kr-banner">
                 No keyword checked yet. Enter a keyword above and click Check rank.
-                {serpConnected ? ' Live Google positions are available.' : ' Positions stay empty until a ranking source is connected.'}
+                {serpConnected ? ' Live Google positions are available from SerpAPI or DataForSEO.' : ' Positions stay empty until SerpAPI or DataForSEO is connected.'}
               </div>
             )}
             <div className="kr-metrics">
@@ -1492,6 +1672,7 @@ function Gsc() {
   const [report, setReport] = useState(null)
   const [propertyId, setPropertyId] = useState('')
   const [error, setError] = useState('')
+  const [fetchingGsc, setFetchingGsc] = useState(false)
 
   async function loadStatus() {
     try { setStatus(await api('/api/module-01/gsc/status')) } catch (err) { setError(err.message) }
@@ -1503,7 +1684,8 @@ function Gsc() {
   async function addProperty(event) {
     event.preventDefault()
     try {
-      await api('/api/module-01/gsc/properties', { method: 'POST', body: JSON.stringify({ property_url: propertyUrl }) })
+      const saved = await api('/api/module-01/gsc/properties', { method: 'POST', body: JSON.stringify({ property_url: propertyUrl }) })
+      if (saved?.id) setPropertyId(saved.id)
       await loadStatus()
     } catch (err) { setError(err.message) }
   }
@@ -1518,6 +1700,20 @@ function Gsc() {
       if (brand) params.set('brand', brand)
       setReport(await api(`/api/module-01/gsc/properties/${id}/reports?${params}`))
     } catch (err) { setError(err.message) }
+  }
+  async function fetchGsc(id = propertyId) {
+    if (!id) { setError('Save a Search Console property first.'); return }
+    setFetchingGsc(true)
+    setError('')
+    try {
+      const params = new URLSearchParams()
+      if (start) params.set('start', start)
+      if (end) params.set('end', end)
+      const result = await api(`/api/module-01/gsc/properties/${id}/refresh?${params}`, { method: 'POST' })
+      if (result.status !== 'available') setError(result.message || 'Search Console data is unavailable.')
+      if (result.report) setReport(result.report)
+      await loadStatus()
+    } catch (err) { setError(err.message) } finally { setFetchingGsc(false) }
   }
   useEffect(() => { loadStatus() }, [])
   return (
@@ -1544,6 +1740,13 @@ function Gsc() {
         <button key={item.id} className="btn" type="button" onClick={() => loadReport(item.id)}>{item.property_url}</button>
       ))}
       {propertyId && (
+        <div className="kr-row">
+          <button className="btn pri" type="button" onClick={() => fetchGsc()} disabled={fetchingGsc}>
+            {fetchingGsc ? 'Fetching GSC…' : 'Fetch live Search Console'}
+          </button>
+        </div>
+      )}
+      {propertyId && (
         <ImportForm
           label="Import Search Console rows"
           buildPath={() => `/api/module-01/gsc/properties/${propertyId}/import`}
@@ -1554,7 +1757,7 @@ function Gsc() {
       )}
       {error && <p className="kr-error">{error}</p>}
       {result && <p>CTR: {result.ctr}% using {result.formula}</p>}
-      {!report && <p className="kr-muted">No imported Search Console rows yet. Live GSC fetch stays disconnected.</p>}
+      {!report && <p className="kr-muted">No Search Console rows yet. Fetch live GSC when credentials are in backend/.env, or import an authorized export. Rows are never invented.</p>}
       {report && (
         <>
           <div className="kr-banner">{report.hidden_queries.note}</div>
@@ -1782,7 +1985,7 @@ function PersonalKd() {
   return (
     <section className="kr-card">
       <h2>Personal Keyword Difficulty &amp; Topical Authority</h2>
-      <p className="kr-muted">Enter a domain and one query to compare the general difficulty estimate with site-specific inputs and ranking strength. Missing domain or query pages are crawled first.</p>
+      <p className="kr-muted">Enter a domain and one query to compare the general difficulty estimate with site-specific inputs and ranking strength. Ranking strength uses a stored Rank Tracker check first, then a live Google position from SerpAPI or DataForSEO. Missing domain or query pages are crawled first.</p>
       <form className="kr-row" onSubmit={run}>
         <input value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="Domain" />
         <input value={keyword} onChange={(e) => setKeyword(e.target.value)} placeholder="Keyword" />
@@ -1794,13 +1997,13 @@ function PersonalKd() {
       {result && (
         <>
           <div className="kr-metrics">
-            <Metric label="General KD estimate" value={result.general_kd} />
+            <Metric label="General KD" value={result.general_kd} />
             <Metric label="Personal KD (this domain)" value={result.personal_kd} />
             <Metric label="Topical authority" value={result.topical_authority?.score} />
             <Metric label="Ranking strength" value={result.factors.ranking_strength?.value} />
           </div>
           <div className="kr-banner">
-            <strong>General difficulty estimate:</strong> {result.general_kd ?? 'unavailable'} ({result.general_kd_detail?.difficulty_status || 'unavailable'}, internal estimate)
+            <strong>General KD:</strong> {result.general_kd ?? 'unavailable'} ({result.general_kd_detail?.difficulty_status || 'unavailable'}{result.general_kd_method?.startsWith?.('dataforseo') ? ', DataForSEO' : ', internal estimate'})
             {' | '}<strong>Personal KD for {result.domain}:</strong> {result.personal_kd ?? 'unavailable'}
             {' | '}<strong>Topical authority:</strong> {result.topical_authority?.score ?? 'unavailable'} ({result.topical_authority?.status || 'unavailable'})
           </div>
@@ -1819,7 +2022,7 @@ function PersonalKd() {
             matched keyword tokens = {result.site_inputs?.matched_keyword_tokens ?? 0}/{result.site_inputs?.keyword_tokens ?? 0},
             internal links = {result.site_inputs?.internal_links ?? 0},
             referring domains = {result.site_inputs?.referring_domains ?? 'unavailable'},
-            latest rank position = {result.site_inputs?.latest_rank_position ?? (result.site_inputs?.ranking_status === 'not_in_top_results' ? 'not in top 100' : 'unavailable')}.
+            latest rank position = {result.site_inputs?.latest_rank_position ?? (result.site_inputs?.ranking_status === 'not_in_top_results' ? 'not in top 100' : 'unavailable')}{result.site_inputs?.ranking_source ? ` (${result.site_inputs.ranking_source})` : ''}.
           </p>
           <p className="kr-muted">Missing signals: {(result.missing_signals || []).join(', ') || 'none'}</p>
           <p className="kr-muted">{result.disclaimer} {result.topical_authority?.disclaimer}</p>
@@ -1945,7 +2148,7 @@ function Cannibal() {
   return (
     <section className="kr-card">
       <h2>Cannibalization Report</h2>
-      <p className="kr-muted">Enter a website, save its pages, then check those saved pages. The report needs at least 2 saved pages to compare URLs.</p>
+      <p className="kr-muted">Enter a website, save its pages, then check those saved pages. The report needs at least 2 saved pages to compare URLs. Competing URL positions come from Rank Tracker history, then live Google results from SerpAPI or DataForSEO when a ranking source is connected.</p>
       <form className="kr-row" onSubmit={run}>
         <input
           value={domain}
@@ -1997,7 +2200,7 @@ function Cannibal() {
   )
 }
 
-function MapRank() {
+function MapRank({ integrations }) {
   const [form, setForm] = useState({
     keyword: '',
     extraKeywords: '',
@@ -2070,6 +2273,8 @@ function MapRank() {
   return (
     <section className="kr-card">
       <h2>Map Rank Tracker</h2>
+      <p className="kr-lead">Check Google Maps rank for a business across a local grid. Live ranks come from SerpAPI Google Maps first, then DataForSEO Google Maps when it is connected. Missing cells stay empty and are not invented.</p>
+      <p className="kr-muted">{integrations?.providers?.google_maps_rankings?.connected ? 'A Maps ranking source is connected.' : 'Map ranks stay empty until SERP_API_KEY or DATAFORSEO_API_KEY is connected.'}</p>
       <form className="kr-row" onSubmit={create}>
         <input value={form.keyword} onChange={(e) => setForm({ ...form, keyword: e.target.value })} placeholder="Local keyword" required />
         <input value={form.extraKeywords} onChange={(e) => setForm({ ...form, extraKeywords: e.target.value })} placeholder="More keywords" />
@@ -2125,6 +2330,10 @@ function MapRank() {
   )
 }
 
+function metricDash(value) {
+  return value === null || value === undefined || value === '' ? '—' : value
+}
+
 function Strategy() {
   const [name, setName] = useState('')
   const [listName, setListName] = useState('Saved keywords')
@@ -2137,6 +2346,12 @@ function Strategy() {
   const [strategyDetail, setStrategyDetail] = useState(null)
   const [moveTarget, setMoveTarget] = useState('')
   const [clusterKeywords, setClusterKeywords] = useState({})
+  const [magicSeed, setMagicSeed] = useState('')
+  const [magicMode, setMagicMode] = useState('matching')
+  const [magicRows, setMagicRows] = useState([])
+  const [magicMessage, setMagicMessage] = useState('')
+  const [magicLoading, setMagicLoading] = useState(false)
+  const [building, setBuilding] = useState(false)
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const debouncedSearch = useDebouncedValue(search)
@@ -2151,6 +2366,122 @@ function Strategy() {
     setLists(nextLists)
     setStrategies(nextStrategies)
     return { lists: nextLists, strategies: nextStrategies }
+  }
+
+  async function runMagic(mode = magicMode) {
+    const seed = magicSeed.trim()
+    if (!seed) {
+      setError('Enter a seed keyword for Magic Tool, for example laptop.')
+      setMessage('')
+      return
+    }
+    setMagicMode(mode)
+    setMagicLoading(true)
+    setError('')
+    setMagicMessage('Finding matching keywords from saved records and indexed crawler pages...')
+    try {
+      const params = new URLSearchParams({
+        q: seed,
+        mode,
+        market: 'default',
+        language: 'en',
+        limit: '50',
+        sort: 'keyword',
+      })
+      const data = await api(`/api/module-01/magic-tool?${params}`)
+      setMagicRows(data.items || [])
+      setMagicMessage(
+        data.message
+        || `${(data.items || []).length} keyword(s) found. Volume and CPC come from DataForSEO when it is connected.`,
+      )
+    } catch (err) {
+      setMagicRows([])
+      setError(err.message)
+      setMagicMessage('')
+    } finally {
+      setMagicLoading(false)
+    }
+  }
+
+  async function saveMagicKeyword(row, addToStrategy = false) {
+    const value = String(row?.keyword || '').trim()
+    if (!value) return
+    setError('')
+    setMessage('')
+    try {
+      const target = await ensureList()
+      await api(`/api/module-01/lists/${target.id}/items`, { method: 'POST', body: JSON.stringify({ keyword: value, keyword_id: row.id }) })
+      await refresh()
+      await openList(target.id)
+      if (addToStrategy) {
+        let plan = strategyDetail
+        if (!plan) {
+          const created = await api('/api/module-01/strategies', { method: 'POST', body: JSON.stringify({ name: `${magicSeed.trim() || value} plan` }) })
+          await api(`/api/module-01/strategies/${created.id}/clusters`, { method: 'POST', body: JSON.stringify({ name: 'Pillar topic', suggested_pillar_page: `/${(magicSeed.trim() || value).toLowerCase().replace(/\s+/g, '-')}` }) })
+          await api(`/api/module-01/strategies/${created.id}/clusters`, { method: 'POST', body: JSON.stringify({ name: 'Supporting topics' }) })
+          await refresh()
+          plan = await openStrategy(created.id)
+        }
+        const cluster = plan.clusters?.[0]
+        if (cluster) {
+          const saved = row.id ? row : await api('/api/module-01/keywords', { method: 'POST', body: JSON.stringify({ keyword: value }) })
+          await api(`/api/module-01/strategies/clusters/${cluster.id}/items`, {
+            method: 'POST',
+            body: JSON.stringify({
+              keyword_id: saved.id,
+              role: (cluster.items || []).length ? 'supporting' : 'pillar',
+              suggested_page: `/${value.replace(/\s+/g, '-')}`,
+            }),
+          })
+          await openStrategy(plan.id)
+        }
+      }
+      setMessage(addToStrategy ? `Saved "${value}" to the list and strategy.` : `Saved "${value}" to ${target.name}.`)
+    } catch (err) { setError(err.message) }
+  }
+
+  async function saveAllMagicKeywords() {
+    if (!magicRows.length) {
+      setError('Run Magic Tool first.')
+      return
+    }
+    setError('')
+    try {
+      const target = await ensureList()
+      for (const row of magicRows) {
+        await api(`/api/module-01/lists/${target.id}/items`, {
+          method: 'POST',
+          body: JSON.stringify({ keyword: row.keyword, keyword_id: row.id }),
+        })
+      }
+      await refresh()
+      await openList(target.id)
+      setMessage(`Saved ${magicRows.length} Magic Tool keyword(s) to ${target.name}.`)
+    } catch (err) { setError(err.message) }
+  }
+
+  async function buildStrategyFromList() {
+    if (!listDetail) {
+      setError('Open a list with keywords first.')
+      return
+    }
+    if (!(listDetail.items || []).length) {
+      setError('Add keywords to this list before building a strategy.')
+      return
+    }
+    setBuilding(true)
+    setError('')
+    setMessage('')
+    try {
+      const created = await api('/api/module-01/strategies/from-list', {
+        method: 'POST',
+        body: JSON.stringify({ list_id: listDetail.id, name: name.trim() || `${listDetail.name} strategy` }),
+      })
+      await refresh()
+      await openStrategy(created.id)
+      setMessage(created.message || `Strategy "${created.name}" built from ${listDetail.name}.`)
+    } catch (err) { setError(err.message) }
+    finally { setBuilding(false) }
   }
 
   async function openList(id) {
@@ -2396,7 +2727,9 @@ function Strategy() {
       .then(async ({ lists: nextLists, strategies: nextStrategies }) => {
         const savedList = sessionStorage.getItem('kr_strategy_list')
         const savedPlan = sessionStorage.getItem('kr_strategy_plan')
-        const listId = nextLists.find((item) => item.id === savedList)?.id || nextLists[0]?.id
+        const listId = nextLists.find((item) => item.id === savedList)?.id
+          || nextLists.find((item) => Number(item.item_count) > 0)?.id
+          || nextLists[0]?.id
         const planId = nextStrategies.find((item) => item.id === savedPlan)?.id || nextStrategies[0]?.id
         if (listId) await openList(listId)
         if (planId) await openStrategy(planId)
@@ -2412,12 +2745,59 @@ function Strategy() {
   return (
     <section className="kr-card">
       <h2>Keyword Strategy Builder</h2>
-      <p className="kr-lead">Save keywords in a list, then group them into a content plan. This page organizes keywords. It does not check Google rankings.</p>
+      <p className="kr-lead">Find keywords with Magic Tool, save them in a list, then group them into a content plan. This page organizes keywords. It does not check Google rankings. Magic Tool uses DataForSEO keyword ideas, volume, CPC, and Keyword Difficulty when the API key is connected.</p>
       <div className="kr-banner">
-        You add every list keyword and strategy topic yourself. Nothing is filled in automatically. Use Remove to take a keyword out of a list or topic, or Delete to drop a whole list or strategy.
+        Magic Tool uses DataForSEO keyword ideas, volume, CPC, and Keyword Difficulty when connected, plus saved keywords and indexed crawler pages. Missing volume, CPC, or KD stay empty and are not invented. Build strategy from list groups related saved keywords into topics.
       </div>
       {error && <p className="kr-error">{error}</p>}
       {message && <p className="kr-banner ok">{message}</p>}
+
+      <h3>Magic Tool</h3>
+      <form
+        className="kr-simple two"
+        onSubmit={(event) => {
+          event.preventDefault()
+          runMagic(magicMode)
+        }}
+      >
+        <label className="kr-field">
+          <span>Seed keyword</span>
+          <input value={magicSeed} onChange={(e) => setMagicSeed(e.target.value)} placeholder="laptop" />
+          <small>Search Matching terms, Questions, Also rank for, or People also talk about.</small>
+        </label>
+        <button className="btn pri" type="submit" disabled={magicLoading}>{magicLoading ? 'Searching…' : 'Find keywords'}</button>
+      </form>
+      <div className="kr-row">
+        {KEYWORD_IDEA_TABS.map(([mode, label]) => (
+          <button key={mode} className={`btn${magicMode === mode ? ' pri' : ''}`} type="button" onClick={() => runMagic(mode)} disabled={magicLoading}>
+            {label}
+          </button>
+        ))}
+        <button className="btn" type="button" onClick={saveAllMagicKeywords} disabled={!magicRows.length}>Save all to list</button>
+      </div>
+      {magicMessage && <p className="kr-muted">{magicMessage}</p>}
+      {magicRows.length > 0 && (
+        <div className="kr-table-wrap">
+          <table className="kr-table">
+            <thead><tr><th>Keyword</th><th>Intent</th><th>KD</th><th>Volume</th><th>CPC</th><th></th></tr></thead>
+            <tbody>
+              {magicRows.map((item) => (
+                <tr key={item.id || item.normalized_keyword}>
+                  <td><strong>{item.keyword}</strong></td>
+                  <td>{item.intent || '—'}</td>
+                  <td>{metricDash(item.difficulty)}</td>
+                  <td>{metricDash(item.search_volume)}</td>
+                  <td>{metricDash(item.cpc)}</td>
+                  <td>
+                    <button className="btn" type="button" onClick={() => saveMagicKeyword(item, false)}>Save to list</button>
+                    <button className="btn" type="button" onClick={() => saveMagicKeyword(item, true)}>Add to strategy</button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
 
       <form className="kr-simple two" onSubmit={saveKeyword}>
         <label className="kr-field">
@@ -2435,7 +2815,7 @@ function Strategy() {
           <div className="kr-row">
             {lists.map((item) => (
               <button key={item.id} className={`btn${listDetail?.id === item.id ? ' on' : ''}`} type="button" onClick={() => openList(item.id)}>
-                {item.name}
+                {item.name} ({item.item_count ?? 0})
               </button>
             ))}
           </div>
@@ -2445,26 +2825,35 @@ function Strategy() {
         <>
           <div className="kr-row">
             <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Filter saved keywords" />
+            <button className="btn pri" type="button" onClick={buildStrategyFromList} disabled={building}>
+              {building ? 'Building…' : 'Build strategy from list'}
+            </button>
             <button className="btn" type="button" onClick={exportList}>Export list</button>
             <button className="btn" type="button" onClick={deleteOpenList}>Delete list</button>
           </div>
           {filteredItems.length ? (
             <div className="kr-table-wrap">
               <table className="kr-table">
-                <thead><tr><th>Keyword</th><th>Volume</th><th>KD</th><th></th></tr></thead>
+                <thead><tr><th>Keyword</th><th>Intent</th><th>Volume</th><th>CPC</th><th>KD</th><th></th></tr></thead>
                 <tbody>
                   {filteredItems.map((item) => (
                     <tr key={item.id}>
                       <td><strong>{item.keyword}</strong></td>
-                      <td>{item.search_volume ?? 'unavailable'}</td>
-                      <td>{item.difficulty ?? 'unavailable'}</td>
+                      <td>{item.intent || '—'}</td>
+                      <td>{metricDash(item.search_volume)}</td>
+                      <td>{metricDash(item.cpc)}</td>
+                      <td>{metricDash(item.difficulty)}</td>
                       <td>
-                        {strategyDetail?.clusters?.[0] && (
-                          <button className="btn" type="button" onClick={() => addClusterKeyword(strategyDetail.clusters[0].id, 'pillar', item.keyword)}>Add to pillar</button>
-                        )}
-                        {strategyDetail?.clusters?.[1] && (
-                          <button className="btn" type="button" onClick={() => addClusterKeyword(strategyDetail.clusters[1].id, 'supporting', item.keyword)}>Add to supporting</button>
-                        )}
+                        {(strategyDetail?.clusters || []).map((cluster, index) => (
+                          <button
+                            key={cluster.id}
+                            className="btn"
+                            type="button"
+                            onClick={() => addClusterKeyword(cluster.id, index === 0 ? 'pillar' : 'supporting', item.keyword)}
+                          >
+                            Add to {cluster.name}
+                          </button>
+                        ))}
                         <button className="btn" type="button" onClick={() => removeFromList(item.id)}>Remove</button>
                       </td>
                     </tr>
@@ -2473,7 +2862,7 @@ function Strategy() {
               </table>
             </div>
           ) : (
-            <p className="kr-muted">{(listDetail.items || []).length ? 'No keywords match this filter.' : 'No keywords in this list yet. Enter a keyword above and click Save keyword.'}</p>
+            <p className="kr-muted">{(listDetail.items || []).length ? 'No keywords match this filter.' : 'No keywords in this list yet. Use Magic Tool or Save keyword.'}</p>
           )}
         </>
       ) : (
@@ -2485,7 +2874,7 @@ function Strategy() {
         <label className="kr-field">
           <span>Strategy name</span>
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="MacBook pages" />
-          <small>This only creates empty groups. You add the keywords after that.</small>
+          <small>Create an empty plan, or use Build strategy from list to group saved keywords automatically.</small>
         </label>
         <button className="btn pri" type="submit">Create strategy</button>
       </form>
@@ -2682,46 +3071,1614 @@ function AiVisibility() {
   )
 }
 
+function formatObservedAt(value) {
+  if (!value) return '—'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? String(value) : date.toISOString().slice(0, 10)
+}
+
+function RatingCard({ title, rating, note }) {
+  const withheld = rating?.score == null
+  const score = withheld ? '—' : rating.score
+  const signals = rating?.signals
+  return (
+    <div className="kr-metric">
+      <span>{title}</span>
+      <strong className={withheld ? 'is-unavailable' : ''}>{score}</strong>
+      <small>
+        Provider: {rating?.provider || '—'}
+        <br />
+        Scale: {rating?.scale || '0-100'}
+        <br />
+        Observed: {formatObservedAt(rating?.observed_at)}
+        <br />
+        Status: {rating?.status || 'unlicensed'}
+        {rating?.message && (
+          <>
+            <br />
+            {rating.message}
+          </>
+        )}
+        {signals && (
+          <>
+            {signals.referring_domains != null && (
+              <>
+                <br />
+                Referring domains: {signals.referring_domains}
+              </>
+            )}
+            {signals.inbound_links != null && (
+              <>
+                <br />
+                Inbound links: {signals.inbound_links}
+              </>
+            )}
+            {signals.dofollow_links != null && (
+              <>
+                <br />
+                Dofollow: {signals.dofollow_links}
+              </>
+            )}
+            {signals.internal_inbound_links != null && (
+              <>
+                <br />
+                Internal inbound: {signals.internal_inbound_links}
+              </>
+            )}
+            {signals.internal_source_hosts != null && (
+              <>
+                <br />
+                Internal sources: {signals.internal_source_hosts}
+              </>
+            )}
+            {signals.total_results != null && (
+              <>
+                <br />
+                Google mention results: {signals.total_results}
+              </>
+            )}
+            {signals.organic_count != null && (
+              <>
+                <br />
+                Organic rows: {signals.organic_count}
+              </>
+            )}
+            {signals.verified_links != null && (
+              <>
+                <br />
+                Verified hrefs: {signals.verified_links}
+              </>
+            )}
+            {signals.position != null && (
+              <>
+                <br />
+                SERP position: {signals.position}
+              </>
+            )}
+          </>
+        )}
+      </small>
+      {note && <small>{note}</small>}
+    </div>
+  )
+}
+
+function EmptyTable({ message }) {
+  return <p className="kr-muted">{message}</p>
+}
+
+function AhrefsLiveReport({ data }) {
+  if (!data) return null
+  const metrics = data.stats?.metrics || {}
+  const backlinks = data.backlinks?.items || []
+  const refs = data.refs?.items || []
+  return (
+    <div>
+      <h3>Ahrefs Site Explorer</h3>
+      <p className="kr-muted">
+        Public Ahrefs keys fill Domain Rating only. URL Rating and backlinks stay empty
+        unless the key has Site Explorer access. Scores are not invented.
+      </p>
+      {data.rating?.domain_rating != null && (
+        <p className="kr-muted">
+          <a href={data.rating.attribution_url || 'https://ahrefs.com/'} target="_blank" rel="noreferrer">
+            {data.rating.attribution || 'Domain Rating by Ahrefs'}
+          </a>
+        </p>
+      )}
+      {(data.rating?.message || data.urlRating?.message || data.backlinks?.message) && (
+        <p className="kr-muted">
+          {data.rating?.message || data.urlRating?.message || data.backlinks?.message}
+        </p>
+      )}
+      <div className="kr-metrics">
+        <p>DR: {data.rating?.domain_rating ?? '—'}</p>
+        <p>UR: {data.urlRating?.url_rating ?? '—'}</p>
+        <p>Live backlinks: {metrics.live ?? '—'}</p>
+        <p>Live referring domains: {metrics.live_refdomains ?? '—'}</p>
+      </div>
+      {backlinks.length ? (
+        <div className="kr-table-wrap">
+          <table className="kr-table">
+            <thead>
+              <tr>
+                <th>From</th>
+                <th>To</th>
+                <th>Anchor</th>
+                <th>Nofollow</th>
+              </tr>
+            </thead>
+            <tbody>
+              {backlinks.map((row) => (
+                <tr key={`${row.source_url}-${row.target_url}`}>
+                  <td>{row.source_url}</td>
+                  <td>{row.target_url}</td>
+                  <td>{row.anchor_text || '—'}</td>
+                  <td>{row.nofollow ? 'nofollow' : 'dofollow'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <EmptyTable message="No Ahrefs backlinks yet." />
+      )}
+      {refs.length ? (
+        <div className="kr-table-wrap">
+          <table className="kr-table">
+            <thead>
+              <tr>
+                <th>Referring domain</th>
+                <th>DR</th>
+                <th>Backlinks</th>
+              </tr>
+            </thead>
+            <tbody>
+              {refs.map((row) => (
+                <tr key={row.referring_domain}>
+                  <td>{row.referring_domain}</td>
+                  <td>{row.domain_rating ?? '—'}</td>
+                  <td>{row.backlinks ?? '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+function CrawlerBacklinkReport({ profile, crawl, discovery, ahrefs }) {
+  if (!profile) return null
+  const found = discovery || crawl?.backlink_discovery
+  return (
+    <>
+      {crawl?.message && <p className="kr-banner">{crawl.message}</p>}
+      {crawl?.results?.length > 0 && crawl.pages_indexed === 0 && (
+        <p className="kr-muted">
+          {crawl.results.map((row) => `${row.url}: ${row.ok ? 'saved' : (row.reason || 'failed')}`).join(' · ')}
+        </p>
+      )}
+      {ahrefs && (
+        <>
+          <h3>Ahrefs backlinks</h3>
+          <p className="kr-muted">
+            {ahrefs.message || 'Ahrefs rows are stored in the same inbound index as the crawler.'}
+          </p>
+          <p className="kr-muted">
+            Stored: {ahrefs.stored_links ?? ahrefs.count ?? 0}
+            {' · '}Referring domains: {ahrefs.referring_domains?.count ?? ahrefs.referring_domains?.items?.length ?? 0}
+          </p>
+          {ahrefs.domain_rating?.domain_rating != null && (
+            <p className="kr-muted">
+              <a href={ahrefs.attribution_url || 'https://ahrefs.com/'} target="_blank" rel="noreferrer">
+                {ahrefs.attribution || 'Domain Rating by Ahrefs'}
+              </a>
+              {': '}{ahrefs.domain_rating.domain_rating}
+            </p>
+          )}
+        </>
+      )}
+      {found && (
+        <>
+          <h3>Discovered backlinks</h3>
+          <p className="kr-muted">
+            {found.message || 'Measured backlinks only. Mentions without an href are not stored as links.'}
+            {found.cached ? ' Showing cached discovery from this process.' : ''}
+          </p>
+          <p className="kr-muted">
+            Query: {found.query || '—'}
+            {' · '}SERP: {found.serp?.provider || '—'} ({found.serp?.candidates ?? 0} candidates)
+            {' · '}Live-verified hrefs: {found.verified_links ?? 0}
+            {' · '}Mentions without href: {found.mention_only ?? 0}
+            {' · '}DataForSEO index: {found.index?.stored_links ?? 0} ({found.index?.status || 'skipped'})
+          </p>
+        </>
+      )}
+      <h3>Indexed pages</h3>
+      {profile.indexed_pages?.length ? (
+        <div className="kr-table-wrap">
+          <table className="kr-table">
+            <thead>
+              <tr>
+                <th>Page</th>
+                <th>Title</th>
+                <th>Status</th>
+                <th>Crawl</th>
+                <th>Inlinks</th>
+              </tr>
+            </thead>
+            <tbody>
+              {profile.indexed_pages.map((row) => (
+                <tr key={row.url}>
+                  <td>{row.url}</td>
+                  <td>{row.title || '—'}</td>
+                  <td>{row.http_status ?? '—'}</td>
+                  <td>{row.crawl_status || '—'}</td>
+                  <td>{row.inlink_count ?? '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <EmptyTable message="No crawled pages for this domain yet." />
+      )}
+
+      <h3>Strong pages</h3>
+      <p className="kr-muted">Ranked from crawler inbound links, including same-domain links.</p>
+      {profile.strong_pages?.length ? (
+        <div className="kr-table-wrap">
+          <table className="kr-table">
+            <thead>
+              <tr>
+                <th>Page</th>
+                <th>Strength</th>
+                <th>External inbound</th>
+                <th>Internal inbound</th>
+                <th>Referring domains</th>
+              </tr>
+            </thead>
+            <tbody>
+              {profile.strong_pages.map((page) => (
+                <tr key={page.url}>
+                  <td><strong>{page.url}</strong></td>
+                  <td>{page.internal_page_strength ?? '—'}</td>
+                  <td>{page.inbound_links ?? '—'}</td>
+                  <td>{page.internal_inbound_links ?? '—'}</td>
+                  <td>{page.referring_domains ?? '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <EmptyTable message={profile.empty_message || 'No crawled pages with inbound links.'} />
+      )}
+
+      <h3>Referring domains</h3>
+      {profile.referring_domains?.length ? (
+        <div className="kr-table-wrap">
+          <table className="kr-table">
+            <thead>
+              <tr>
+                <th>Referring domain</th>
+                <th>Inbound links</th>
+                <th>Dofollow</th>
+              </tr>
+            </thead>
+            <tbody>
+              {profile.referring_domains.map((row) => (
+                <tr key={row.referring_domain}>
+                  <td>{row.referring_domain}</td>
+                  <td>{row.inbound_links}</td>
+                  <td>{row.dofollow_links}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <EmptyTable message="No external referring domains yet. Ahrefs Site Explorer rows appear here on crawl when the key allows it. Mentions without a link are not backlinks." />
+      )}
+
+      <h3>Inbound links</h3>
+      {profile.inbound_links?.length ? (
+        <div className="kr-table-wrap">
+          <table className="kr-table">
+            <thead>
+              <tr>
+                <th>Source</th>
+                <th>Source domain</th>
+                <th>Target</th>
+                <th>Follow</th>
+                <th>Anchor</th>
+                <th>Source</th>
+              </tr>
+            </thead>
+            <tbody>
+              {profile.inbound_links.map((row, index) => (
+                <tr key={`${row.source_url}-${row.target_url}-${index}`}>
+                  <td>{row.source_url}</td>
+                  <td>{row.source_domain || '—'}</td>
+                  <td>{row.target_url}</td>
+                  <td>{row.nofollow ? 'nofollow' : 'dofollow'}</td>
+                  <td>{row.anchor_text || '—'}</td>
+                  <td>{row.discovery_source || 'crawler'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <EmptyTable message="No external inbound links yet. Show ratings stores Ahrefs backlinks here when the key has Site Explorer access. Public keys cannot list backlinks." />
+      )}
+
+      <h3>Internal links</h3>
+      {profile.internal_links?.length ? (
+        <div className="kr-table-wrap">
+          <table className="kr-table">
+            <thead>
+              <tr>
+                <th>Source</th>
+                <th>Target</th>
+                <th>Follow</th>
+                <th>Anchor</th>
+              </tr>
+            </thead>
+            <tbody>
+              {profile.internal_links.map((row, index) => (
+                <tr key={`${row.source_url}-${row.target_url}-${index}`}>
+                  <td>{row.source_url}</td>
+                  <td>{row.target_url}</td>
+                  <td>{row.nofollow ? 'nofollow' : 'dofollow'}</td>
+                  <td>{row.anchor_text || '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <EmptyTable message="No same-domain links yet. Crawl the site to build its internal graph." />
+      )}
+
+      <h3>Outbound links</h3>
+      {profile.outbound_domains?.length ? (
+        <div className="kr-table-wrap">
+          <table className="kr-table">
+            <thead>
+              <tr>
+                <th>Outbound domain</th>
+                <th>Links</th>
+                <th>Nofollow</th>
+              </tr>
+            </thead>
+            <tbody>
+              {profile.outbound_domains.map((row) => (
+                <tr key={row.domain}>
+                  <td>{row.domain}</td>
+                  <td>{row.outbound_links}</td>
+                  <td>{row.nofollow_links}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <EmptyTable message="No outbound links stored for this domain." />
+      )}
+      {profile.outbound_links?.length ? (
+        <div className="kr-table-wrap">
+          <table className="kr-table">
+            <thead>
+              <tr>
+                <th>Source</th>
+                <th>Target</th>
+                <th>Follow</th>
+                <th>Anchor</th>
+              </tr>
+            </thead>
+            <tbody>
+              {profile.outbound_links.map((row, index) => (
+                <tr key={`${row.source_url}-${row.target_url}-${index}`}>
+                  <td>{row.source_url}</td>
+                  <td>{row.target_url}</td>
+                  <td>{row.nofollow ? 'nofollow' : 'dofollow'}</td>
+                  <td>{row.anchor_text || '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+
+      <h3>Crawler risk signals</h3>
+      {profile.risk_signals?.length ? (
+        <div className="kr-table-wrap">
+          <table className="kr-table">
+            <thead>
+              <tr>
+                <th>Source</th>
+                <th>Target</th>
+                <th>Reasons</th>
+              </tr>
+            </thead>
+            <tbody>
+              {profile.risk_signals.map((row, index) => (
+                <tr key={`${row.source_url}-${row.target_url}-${index}`}>
+                  <td>{row.source_url}</td>
+                  <td>{row.target_url}</td>
+                  <td>{(row.reasons || []).join(', ')}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <EmptyTable message="No crawler-evident risks yet (nofollow inbound or broken crawled targets)." />
+      )}
+    </>
+  )
+}
+
+function formatDelta(delta) {
+  if (!delta) return '—'
+  const value = delta.delta
+  if (value == null) return '—'
+  return value > 0 ? `+${value}` : String(value)
+}
+
 function DrUr() {
-  return <ModulePlaceholder title="DR & UR" items={[
-    'Show separate domain and page scores with provider, scale, and observation date.',
-    'Withhold unlicensed scores.',
-  ]} />
+  const [domain, setDomain] = useState('coffee.example')
+  const [url, setUrl] = useState('')
+  const [left, setLeft] = useState('coffee.example')
+  const [right, setRight] = useState('tea.example')
+  const [leftUrl, setLeftUrl] = useState('')
+  const [rightUrl, setRightUrl] = useState('')
+  const [result, setResult] = useState(null)
+  const [comparison, setComparison] = useState(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [importMetric, setImportMetric] = useState('dr')
+  const [importTarget, setImportTarget] = useState('coffee.example')
+  const [importScore, setImportScore] = useState('')
+  const [importProvider, setImportProvider] = useState('')
+  const [importSource, setImportSource] = useState('authorized_import')
+  const [importDate, setImportDate] = useState('')
+  const [importMessage, setImportMessage] = useState('')
+  const [ahrefsStatus, setAhrefsStatus] = useState(null)
+  const [ahrefsLive, setAhrefsLive] = useState(null)
+
+  const profile = result?.crawler_profile
+  const history = result?.observation_history
+
+  useEffect(() => {
+    api('/api/module-02/ahrefs/status').then(setAhrefsStatus).catch(() => setAhrefsStatus(null))
+  }, [])
+
+  async function lookup(event) {
+    event?.preventDefault()
+    await crawlSite()
+  }
+
+  async function crawlSite(event) {
+    event?.preventDefault()
+    setBusy(true)
+    setError('')
+    setComparison(null)
+    try {
+      const target = domain.trim()
+      const page = url.trim()
+      setResult(await api('/api/module-02/dr-ur/crawl', {
+        method: 'POST',
+        body: JSON.stringify({
+          domain: target,
+          url: page || (target.includes('/') || target.includes('://') ? target : undefined),
+        }),
+      }))
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function compare(event) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      const params = new URLSearchParams({ left: left.trim(), right: right.trim() })
+      if (leftUrl.trim()) params.set('left_url', leftUrl.trim())
+      if (rightUrl.trim()) params.set('right_url', rightUrl.trim())
+      setComparison(await api(`/api/module-02/dr-ur/compare?${params}`))
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function loadAhrefsApi(event) {
+    event?.preventDefault()
+    const target = domain.trim()
+    if (!target) return
+    setBusy(true)
+    setError('')
+    try {
+      const params = new URLSearchParams({ target, limit: '20' })
+      const page = url.trim()
+      const [rating, stats, backlinks, refs] = await Promise.all([
+        api(`/api/module-02/ahrefs/domain-rating?target=${encodeURIComponent(target)}`),
+        api(`/api/module-02/ahrefs/backlinks-stats?target=${encodeURIComponent(target)}`),
+        api(`/api/module-02/ahrefs/backlinks?${params}`),
+        api(`/api/module-02/ahrefs/referring-domains?${params}`),
+      ])
+      const urlRating = page
+        ? await api(`/api/module-02/ahrefs/url-rating?target=${encodeURIComponent(page)}`)
+        : null
+      setAhrefsLive({ rating, urlRating, stats, backlinks, refs })
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function importLicensed(event) {
+    event.preventDefault()
+    setImportMessage('')
+    setError('')
+    try {
+      const payload = {
+        metric: importMetric,
+        target: importTarget.trim(),
+        score: Number(importScore),
+        provider: importProvider.trim(),
+        scale: '0-100',
+        licensed: true,
+        source: importSource.trim(),
+      }
+      if (importDate) payload.observed_at = importDate
+      const saved = await api('/api/module-02/dr-ur/observations', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+      setImportMessage(`Saved licensed ${saved.metric.toUpperCase()} ${saved.score} from ${saved.provider}.`)
+      await lookup()
+    } catch (err) {
+      setError(err.message)
+    }
+  }
+
+  return (
+    <section className="kr-card">
+      <h2>DR & UR</h2>
+      <p className="kr-muted">
+        Domain Rating scores a domain's backlink profile. URL Rating scores a page's link strength.
+        They are not Google metrics. Unlicensed third-party scores stay empty.
+        Internal crawler strength uses indexed inbound links only and is not Ahrefs DR/UR.
+        Show ratings crawls the site, then pulls Ahrefs Domain Rating and stores Ahrefs
+        backlinks in the same inbound table. A public Ahrefs key fills DR only. Backlinks
+        need a paid Site Explorer key. Rows are not invented.
+      </p>
+      {ahrefsStatus && (
+        <p className={ahrefsStatus.connected ? 'kr-banner ok' : 'kr-muted'}>
+          Ahrefs: {ahrefsStatus.detail}
+        </p>
+      )}
+      <form className="kr-row" onSubmit={lookup}>
+        <input value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="Domain, for example coffee.example" />
+        <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="Optional page URL" />
+        <button className="btn pri" type="submit" disabled={busy}>{busy ? 'Loading…' : 'Show ratings'}</button>
+        <button className="btn" type="button" disabled={busy} onClick={crawlSite}>{busy ? 'Crawling…' : 'Crawl site links'}</button>
+        <button className="btn" type="button" disabled={busy} onClick={loadAhrefsApi}>Load Ahrefs API</button>
+      </form>
+      {error && <p className="kr-error">{error}</p>}
+      {ahrefsLive && <AhrefsLiveReport data={ahrefsLive} />}
+      {result && (
+        <>
+          <p className="kr-banner">{result.disclaimer}</p>
+          {result.ahrefs?.message && <p className="kr-muted">{result.ahrefs.message}</p>}
+          <div className="kr-metrics">
+            <RatingCard
+              title="Domain Rating (DR)"
+              rating={result.domain_rating}
+              note={(
+                <a href="https://ahrefs.com/" target="_blank" rel="noreferrer">
+                  Domain Rating by Ahrefs
+                </a>
+              )}
+            />
+            <RatingCard
+              title="URL Rating (UR)"
+              rating={result.url_rating}
+              note="Licensed Ahrefs UR. Public API keys cannot fetch this. Not internal page strength."
+            />
+            <RatingCard
+              title="Internal domain strength"
+              rating={result.internal_domain_strength}
+              note="Crawler link strength. Not Ahrefs DR and not a Google metric."
+            />
+            {result.internal_page_strength && (
+              <RatingCard
+                title="Internal page strength"
+                rating={result.internal_page_strength}
+                note="Crawler inlinks to this page (homepage if you only entered a domain). Not Ahrefs UR."
+              />
+            )}
+            <RatingCard
+              title="Internal site graph"
+              rating={result.internal_graph_strength}
+              note="Same-domain links from a bounded crawl. Not Ahrefs DR/UR."
+            />
+            {result.serp_domain_presence && (
+              <RatingCard
+                title="SERP domain presence"
+                rating={result.serp_domain_presence}
+                note="SerpAPI mention search + live-verified hrefs. Not Ahrefs DR."
+              />
+            )}
+            {result.serp_url_presence && (
+              <RatingCard
+                title="SERP URL position"
+                rating={result.serp_url_presence}
+                note="Google organic position for the page URL (tracking params stripped). Not Ahrefs UR."
+              />
+            )}
+          </div>
+
+          <CrawlerBacklinkReport
+            profile={profile}
+            crawl={result.crawl}
+            discovery={result.backlink_discovery}
+            ahrefs={result.ahrefs}
+          />
+
+          <h3>Licensed observation history</h3>
+          {(history?.dr?.length || history?.ur?.length) ? (
+            <div className="kr-table-wrap">
+              <table className="kr-table">
+                <thead>
+                  <tr>
+                    <th>Metric</th>
+                    <th>Score</th>
+                    <th>Provider</th>
+                    <th>Scale</th>
+                    <th>Observed</th>
+                    <th>Source</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {[...(history.dr || []), ...(history.ur || [])].map((row) => (
+                    <tr key={row.id || `${row.metric}-${row.observed_at}`}>
+                      <td>{(row.metric || '').toUpperCase()}</td>
+                      <td>{row.score ?? '—'}</td>
+                      <td>{row.provider || '—'}</td>
+                      <td>{row.scale || '0-100'}</td>
+                      <td>{formatObservedAt(row.observed_at)}</td>
+                      <td>{row.source || '—'}</td>
+                      <td>{row.status || '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <EmptyTable message="No licensed DR/UR observations yet. Import an authorized score to record history." />
+          )}
+        </>
+      )}
+      <h3>Compare domains</h3>
+      <form className="kr-row" onSubmit={compare}>
+        <input value={left} onChange={(e) => setLeft(e.target.value)} placeholder="Left domain" />
+        <input value={leftUrl} onChange={(e) => setLeftUrl(e.target.value)} placeholder="Optional left page URL" />
+        <input value={right} onChange={(e) => setRight(e.target.value)} placeholder="Right domain" />
+        <input value={rightUrl} onChange={(e) => setRightUrl(e.target.value)} placeholder="Optional right page URL" />
+        <button className="btn" type="submit" disabled={busy}>Compare</button>
+      </form>
+      {comparison && (
+        <>
+          <div className="kr-metrics">
+            <RatingCard title={`${comparison.left.domain} DR`} rating={comparison.left.domain_rating} />
+            <RatingCard title={`${comparison.right.domain} DR`} rating={comparison.right.domain_rating} />
+            <RatingCard title={`${comparison.left.domain} internal`} rating={comparison.left.internal_domain_strength} />
+            <RatingCard title={`${comparison.right.domain} internal`} rating={comparison.right.internal_domain_strength} />
+            {comparison.left.url_rating && comparison.right.url_rating && (leftUrl || rightUrl) && (
+              <>
+                <RatingCard title={`${comparison.left.domain} UR`} rating={comparison.left.url_rating} />
+                <RatingCard title={`${comparison.right.domain} UR`} rating={comparison.right.url_rating} />
+              </>
+            )}
+          </div>
+          <p className="kr-muted">
+            Licensed DR delta: {formatDelta(comparison.delta?.licensed_dr)}.
+            Internal domain delta: {formatDelta(comparison.delta?.internal_domain_strength)}.
+            Licensed UR delta: {formatDelta(comparison.delta?.licensed_ur)}.
+            {comparison.winner?.side === 'tie' && ' Licensed DR is tied.'}
+            {comparison.winner?.side && comparison.winner.side !== 'tie' && ` Licensed DR lead: ${comparison.winner.domain}.`}
+            {!comparison.winner && ' Licensed DR winner stays empty until both sides have licensed scores.'}
+          </p>
+        </>
+      )}
+      <details className="kr-details">
+        <summary>Import a licensed observation</summary>
+        <p className="kr-muted">Licensed DR/UR only. Unlicensed scores are withheld and cannot be stored.</p>
+        <form className="kr-row" onSubmit={importLicensed}>
+          <select value={importMetric} onChange={(e) => setImportMetric(e.target.value)}>
+            <option value="dr">DR</option>
+            <option value="ur">UR</option>
+          </select>
+          <input value={importTarget} onChange={(e) => setImportTarget(e.target.value)} placeholder="Domain or URL" />
+          <input value={importScore} onChange={(e) => setImportScore(e.target.value)} placeholder="Score 0-100" />
+          <input value={importProvider} onChange={(e) => setImportProvider(e.target.value)} placeholder="Provider" />
+          <input value={importSource} onChange={(e) => setImportSource(e.target.value)} placeholder="authorized_import" />
+          <input type="date" value={importDate} onChange={(e) => setImportDate(e.target.value)} />
+          <button className="btn pri" type="submit">Save licensed score</button>
+        </form>
+        {importMessage && <p className="kr-banner ok">{importMessage}</p>}
+      </details>
+    </section>
+  )
 }
 
 function UnlinkedMentions() {
-  return <ModulePlaceholder title="Unlinked Mentions & Prospects" items={[
-    'Find pages that mention a brand without linking to it or link to competing sites.',
-    'Remove an existing link from the unlinked list and deduplicate prospects by domain.',
-  ]} />
+  const [form, setForm] = useState({ brand: '', domain: '', competitors: '' })
+  const [report, setReport] = useState(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  async function loadReport(domain) {
+    const query = domain ? `?domain=${encodeURIComponent(domain)}` : ''
+    setReport(await api(`/api/module-02/unlinked-mentions${query}`))
+  }
+  useEffect(() => {
+    loadReport('').catch(() => setReport(null))
+  }, [])
+  async function run(event) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      const data = await api('/api/module-02/unlinked-mentions/run', {
+        method: 'POST',
+        body: JSON.stringify({
+          brand: form.brand,
+          domain: form.domain,
+          competitors: form.competitors.split(',').map((item) => item.trim()).filter(Boolean),
+        }),
+      })
+      setReport(data)
+    } catch (err) { setError(err.message) } finally { setBusy(false) }
+  }
+  async function review(path, id, status) {
+    await api(`/api/module-02/unlinked-mentions/${path}/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) })
+    await loadReport(form.domain)
+  }
+  const summary = report?.summary
+  const mentionStrength = (domain) => report?.mention_strengths?.[domain]?.score
+  const prospectStrength = (domain) => report?.prospect_strengths?.[domain]?.score
+  return (
+    <section className="kr-card">
+      <h2>Unlinked Mentions &amp; Prospects</h2>
+      <p className="kr-muted">
+        Find prospects uses Ahrefs Content Explorer when AHREFS_API_KEY allows it, then Google
+        mention search. A mention is kept only if the fetched page contains your brand and does not
+        link to you. Competitor prospects come from those pages plus Ahrefs or DataForSEO competitor
+        backlinks. A public Ahrefs key cannot list mentions. Rows are not invented.
+      </p>
+      <p className="kr-muted">
+        Brand is the name written on other websites, not the URL. Example: brand <strong>HP</strong>,
+        domain <strong>hp.com</strong>. Optional competitors: dell.com, lenovo.com.
+      </p>
+      <form className="kr-simple" onSubmit={run}>
+        <label className="kr-field">
+          <span>Brand name</span>
+          <input value={form.brand} onChange={(e) => setForm({ ...form, brand: e.target.value })} placeholder="HP" />
+        </label>
+        <label className="kr-field">
+          <span>Your domain</span>
+          <input value={form.domain} onChange={(e) => setForm({ ...form, domain: e.target.value })} placeholder="hp.com" />
+        </label>
+        <button className="btn pri" type="submit" disabled={busy || !form.brand.trim() || !form.domain.trim()}>
+          {busy ? 'Searching…' : 'Find prospects'}
+        </button>
+      </form>
+      <p className="kr-muted" style={{ marginTop: -8 }}>
+        Competitors (optional): <input value={form.competitors} onChange={(e) => setForm({ ...form, competitors: e.target.value })} placeholder="tea.example, juice.example" style={{ width: 320 }} />
+      </p>
+      {error && <p className="kr-error">{error}</p>}
+      {report && (
+        <>
+          <p className="kr-banner">{report.disclaimer}</p>
+          {report.live?.message && (
+            <p className="kr-muted">
+              {report.live.message}
+              {report.live.cached ? ' Showing cached live results from this process.' : ''}
+              {report.live.ahrefs?.message ? ` Ahrefs: ${report.live.ahrefs.message}` : ''}
+              {report.live.searches?.length ? (
+                <>
+                  {' '}
+                  {report.live.searches.map((row) => `${row.kind}: ${row.provider || 'none'} (${row.candidates || 0})`).join(' · ')}
+                </>
+              ) : null}
+            </p>
+          )}
+          {summary && (
+            <div className="kr-banner">
+              <strong>{summary.mentions_open} open unlinked mention{summary.mentions_open === 1 ? '' : 's'}</strong>
+              {' · '}linked {summary.mentions_linked}, dismissed {summary.mentions_dismissed}
+              {(report.auto_linked?.length ?? 0) > 0 && <>{' · '}Auto-removed {report.auto_linked.length} (link found on re-check)</>}
+              <br />
+              <strong>{summary.prospects_open} open prospect{summary.prospects_open === 1 ? '' : 's'}</strong>
+              {' · '}contacted {summary.prospects_contacted}
+              {' · '}deduplicated by domain: {summary.prospects_deduped_by_domain} website{summary.prospects_deduped_by_domain === 1 ? '' : 's'}
+            </div>
+          )}
+          <h3>Unlinked mentions</h3>
+          {!report.mentions.length && <p className="kr-muted">No unlinked mentions yet. Run a search or import rows.</p>}
+          {report.mentions.length > 0 && (
+            <div className="kr-table-wrap">
+            <table className="kr-table">
+              <thead><tr><th>Page</th><th>Mention in</th><th>Snippet</th><th>Source</th><th>Strength</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody>
+                {report.mentions.map((item) => (
+                  <tr key={item.id}>
+                    <td><a href={item.page_url} target="_blank" rel="noreferrer">{item.page_domain}</a><div className="kr-muted">{item.page_title || item.page_url}</div></td>
+                    <td>{(item.mention_in || []).join(', ') || 'body'}</td>
+                    <td className="kr-muted">{item.snippet || '—'}</td>
+                    <td>{item.source || '—'}</td>
+                    <td>{mentionStrength(item.page_domain) ?? '—'}</td>
+                    <td>{item.status}</td>
+                    <td>
+                      {item.status === 'open' && (
+                        <>
+                          <button className="btn" type="button" onClick={() => review('mentions', item.id, 'linked')}>Mark linked</button>
+                          {' '}
+                          <button className="btn" type="button" onClick={() => review('mentions', item.id, 'dismissed')}>Dismiss</button>
+                        </>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            </div>
+          )}
+          <h3>Link prospects</h3>
+          <p className="kr-muted">Websites linking to your competitors. One prospect per website per competitor.</p>
+          {!report.prospects.length && <p className="kr-muted">No prospects yet. Add competitors and run a search.</p>}
+          {report.prospects.length > 0 && (
+            <div className="kr-table-wrap">
+            <table className="kr-table">
+              <thead><tr><th>Website</th><th>Links to</th><th>Anchor</th><th>Rel</th><th>Strength</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody>
+                {report.prospects.map((item) => (
+                  <tr key={item.id}>
+                    <td><a href={item.source_url} target="_blank" rel="noreferrer">{item.source_domain}</a><div className="kr-muted">{item.source_title || item.source_url}</div></td>
+                    <td>{item.competitor_domain}<div className="kr-muted">{item.competitor_url}</div></td>
+                    <td>{item.anchor_text || '—'}</td>
+                    <td>{item.rel || (item.nofollow ? 'nofollow' : 'follow')}</td>
+                    <td>{prospectStrength(item.source_domain) ?? '—'}</td>
+                    <td>{item.status}</td>
+                    <td>
+                      {item.status === 'open' && (
+                        <>
+                          <button className="btn" type="button" onClick={() => review('prospects', item.id, 'contacted')}>Contacted</button>
+                          {' '}
+                          <button className="btn" type="button" onClick={() => review('prospects', item.id, 'linked')}>Linked</button>
+                          {' '}
+                          <button className="btn" type="button" onClick={() => review('prospects', item.id, 'dismissed')}>Dismiss</button>
+                        </>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            </div>
+          )}
+          <details className="kr-details">
+            <summary>Import mentions (authorized sources only)</summary>
+            <ImportForm
+              label="Import unlinked mentions"
+              buildPath={() => '/api/module-02/unlinked-mentions/import'}
+              buildBody={(payload) => payload}
+              onDone={() => loadReport(form.domain)}
+              rowsPlaceholder='[{"page_url":"https://news.example/coffee-story","tracked_domain":"coffeeco.example","brand":"CoffeeCo","page_title":"Coffee story","mention_in":["body"],"snippet":"...brand mention text..."}]'
+            />
+          </details>
+        </>
+      )}
+    </section>
+  )
 }
 
 function BacklinkGap() {
-  return <ModulePlaceholder title="Backlink Intelligence & Content Gap" items={[
-    'Track new/lost/broken links, link types, internal/outgoing links, linked domains, keyword gaps, and prospect filters.',
-    'A removed link appears as lost after recheck. A competitor-only keyword appears once in the gap report.',
-  ]} />
+  const [form, setForm] = useState({ domain: '', competitors: '' })
+  const [report, setReport] = useState(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [linkFilter, setLinkFilter] = useState('new')
+  async function loadReport(domain) {
+    setReport(await api(`/api/module-02/backlink-gap?domain=${encodeURIComponent(domain)}`))
+  }
+  async function recheck(event) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      const data = await api('/api/module-02/backlink-gap/recheck', {
+        method: 'POST',
+        body: JSON.stringify({
+          domain: form.domain,
+          competitors: form.competitors.split(',').map((item) => item.trim()).filter(Boolean),
+        }),
+      })
+      setReport(data)
+    } catch (err) { setError(err.message) } finally { setBusy(false) }
+  }
+  async function review(path, id, status) {
+    await api(`/api/module-02/backlink-gap/${path}/${id}`, { method: 'PATCH', body: JSON.stringify({ status }) })
+    await loadReport(form.domain)
+  }
+  const summary = report?.summary
+  const groups = report?.groups || {}
+  const rows = linkFilter === 'all' ? (report?.links || []) : (groups[linkFilter] || [])
+  return (
+    <section className="kr-card">
+      <h2>Backlink Intelligence &amp; Content Gap</h2>
+      <p className="kr-muted">
+        Recheck crawls your domain and up to two competitors (two pages each), then diffs new, lost,
+        and broken links. Internal, outgoing, and inbound types plus content gaps come from that
+        crawler index and imported rankings. Nothing is invented.
+      </p>
+      <form className="kr-simple" onSubmit={recheck}>
+        <label className="kr-field">
+          <span>Your domain</span>
+          <input value={form.domain} onChange={(e) => setForm({ ...form, domain: e.target.value })} placeholder="rust-lang.org" />
+        </label>
+        <label className="kr-field">
+          <span>Competitors</span>
+          <input value={form.competitors} onChange={(e) => setForm({ ...form, competitors: e.target.value })} placeholder="python.org, djangoproject.com" />
+        </label>
+        <button className="btn pri" type="submit" disabled={busy || !form.domain.trim()}>{busy ? 'Checking…' : 'Recheck'}</button>
+      </form>
+      {error && <p className="kr-error">{error}</p>}
+      {report && (
+        <>
+          <p className="kr-banner">{report.disclaimer}</p>
+          {report.harvest && (
+            <p className="kr-muted">
+              {report.harvest.harvested
+                ? `Crawled ${report.harvest.pages_indexed ?? 0} page(s) and stored ${report.harvest.stored_links ?? 0} link(s) before this recheck.`
+                : 'Used the existing crawler index (live crawl skipped in this environment).'}
+            </p>
+          )}
+          {summary && (
+            <div className="kr-banner">
+              <strong>new {summary.new} · lost {summary.lost} · broken {summary.broken}</strong>
+              {' · '}active {summary.active}, dismissed {summary.dismissed}
+              {' · '}internal {report.scopes.internal}, outgoing {report.scopes.outgoing}, inbound {report.scopes.inbound}
+              <br />
+              <strong>{summary.gaps_open} open gap keyword{summary.gaps_open === 1 ? '' : 's'}</strong>
+              {' · '}one row per competitor per keyword
+            </div>
+          )}
+          {report.history?.length > 0 && (
+            <p className="kr-muted">
+              Recheck history: {report.history.slice(0, 5).map((run) => `${run.created_at?.slice(0, 16).replace('T', ' ')} — new ${run.new_count}, lost ${run.lost_count}, broken ${run.broken_count}, gaps ${run.gap_count}`).join(' | ')}
+            </p>
+          )}
+          <h3>Link intelligence</h3>
+          <div className="kr-row">
+            {[['new', 'New'], ['lost', 'Lost'], ['broken', 'Broken'], ['active', 'Active'], ['all', 'All']].map(([id, label]) => (
+              <button key={id} className={`btn${linkFilter === id ? ' pri' : ''}`} type="button" onClick={() => setLinkFilter(id)}>
+                {label} ({id === 'all' ? (report.links || []).length : (groups[id] || []).length})
+              </button>
+            ))}
+          </div>
+          {!rows.length && <p className="kr-muted">No {linkFilter} links. Run a recheck after crawling.</p>}
+          {rows.length > 0 && (
+            <div className="kr-table-wrap">
+            <table className="kr-table">
+              <thead><tr><th>Source</th><th>Target</th><th>Scope</th><th>Type</th><th>Anchor</th><th>Reasons</th><th>Status</th><th>Seen</th><th>Actions</th></tr></thead>
+              <tbody>
+                {rows.map((row) => (
+                  <tr key={row.id}>
+                    <td className="kr-muted">{row.source_url}</td>
+                    <td className="kr-muted">{row.target_url}</td>
+                    <td>{row.scope}</td>
+                    <td>{row.link_type}</td>
+                    <td>{row.anchor_text || '—'}</td>
+                    <td>{(row.broken_reasons || []).join(', ') || '—'}{row.target_status ? ` (${row.target_status})` : ''}</td>
+                    <td>{row.status}</td>
+                    <td className="kr-muted">{String(row.first_seen_at || '').slice(0, 10)} → {String(row.last_seen_at || '').slice(0, 10)}</td>
+                    <td>
+                      {row.status !== 'dismissed' && (
+                        <button className="btn" type="button" onClick={() => review('links', row.id, 'dismissed')}>Dismiss</button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            </div>
+          )}
+          <h3>Linked domains</h3>
+          <div className="kr-metrics">
+            <div className="kr-metric">
+              <span>Outgoing (you link to)</span>
+              <strong>{(report.linked_domains.outgoing || []).length}</strong>
+            </div>
+            <div className="kr-metric">
+              <span>Inbound (link to you)</span>
+              <strong>{(report.linked_domains.inbound || []).length}</strong>
+            </div>
+          </div>
+          <p className="kr-muted">
+            Outgoing: {(report.linked_domains.outgoing || []).slice(0, 10).map((item) => `${item.domain} (${item.links})`).join(', ') || 'none'}
+          </p>
+          <p className="kr-muted">
+            Inbound: {(report.linked_domains.inbound || []).slice(0, 10).map((item) => `${item.domain} (${item.links})`).join(', ') || 'none'}
+          </p>
+          <h3>Content gap</h3>
+          <p className="kr-muted">Keywords competitors target that your pages do not. Sources: crawled page topics and imported ranking rows.</p>
+          {!report.gaps.length && <p className="kr-muted">No gap keywords yet. Add competitors and run a recheck.</p>}
+          {report.gaps.length > 0 && (
+            <div className="kr-table-wrap">
+            <table className="kr-table">
+              <thead><tr><th>Competitor</th><th>Keyword</th><th>Occurrences</th><th>Sources</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody>
+                {report.gaps.map((gap) => (
+                  <tr key={gap.id}>
+                    <td>{gap.competitor_domain}</td>
+                    <td><strong>{gap.keyword}</strong></td>
+                    <td>{gap.occurrences}</td>
+                    <td>{(gap.sources || []).join(', ')}</td>
+                    <td>{gap.status}</td>
+                    <td>
+                      {gap.status === 'open' && (
+                        <button className="btn" type="button" onClick={() => review('gaps', gap.id, 'dismissed')}>Dismiss</button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  )
+}
+
+function networkFill(kind) {
+  if (kind === 'tracked') return '#1d4ed8'
+  if (kind === 'referring') return '#067647'
+  if (kind === 'outbound') return '#b54708'
+  if (kind === 'both') return '#7c3aed'
+  return '#475569'
+}
+
+function NetworkGraph({ nodes, edges }) {
+  if (!nodes?.length) {
+    return <p className="kr-muted">No indexed links to draw yet. Crawl the site to build the graph.</p>
+  }
+  return (
+    <svg className="kr-network" viewBox="0 0 560 440" role="img" aria-label="Crawler link network">
+      {(edges || []).map((edge) => {
+        const from = nodes.find((node) => node.id === edge.from)
+        const to = nodes.find((node) => node.id === edge.to)
+        if (!from || !to) return null
+        return (
+          <line
+            key={`${edge.kind}:${edge.from}->${edge.to}`}
+            x1={from.x}
+            y1={from.y}
+            x2={to.x}
+            y2={to.y}
+            stroke={edge.kind === 'inbound' ? '#067647' : edge.kind === 'outbound' ? '#b54708' : '#94a3b8'}
+            strokeWidth={edge.kind === 'internal' ? 1 : 1.6}
+            strokeOpacity="0.7"
+          />
+        )
+      })}
+      {nodes.map((node) => (
+        <g key={node.id}>
+          <circle
+            cx={node.x}
+            cy={node.y}
+            r={node.kind === 'tracked' ? 22 : 13}
+            fill={networkFill(node.kind)}
+          />
+          <text x={node.x} y={node.y + (node.kind === 'tracked' ? 36 : 26)} textAnchor="middle">
+            {node.label}
+          </text>
+        </g>
+      ))}
+    </svg>
+  )
 }
 
 function AuthorityNetwork() {
-  return <ModulePlaceholder title="Authority Score & Network Graph" items={[
-    'Show Authority Score with source/scale, referring IPs, and network graph relationships.',
-    'Open a network node to inspect referring domains and IP diversity.',
-  ]} />
+  const [domain, setDomain] = useState('example.com')
+  const [result, setResult] = useState(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  async function load(event) {
+    event?.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      setResult(await api(`/api/module-02/authority?domain=${encodeURIComponent(domain.trim())}`))
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function crawl(event) {
+    event?.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      setResult(await api('/api/module-02/authority/crawl', {
+        method: 'POST',
+        body: JSON.stringify({ domain: domain.trim() }),
+      }))
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const network = result?.network
+  const profile = result?.profile
+  return (
+    <section className="kr-card">
+      <h2>Authority Score &amp; Network Graph</h2>
+      <p className="kr-muted">
+        Crawler authority is a 0–100 blend of indexed inbound links and the internal site graph.
+        It is not Ahrefs Authority Score, not Domain Rating, and not Google PageRank. Referring IPs
+        stay empty because fetched-page host IPs are not backlink referring IPs.
+      </p>
+      <form className="kr-row" onSubmit={load}>
+        <input value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="Domain, for example example.com" />
+        <button className="btn" type="submit" disabled={busy}>{busy ? 'Loading…' : 'Show network'}</button>
+        <button className="btn pri" type="button" disabled={busy} onClick={crawl}>{busy ? 'Crawling…' : 'Crawl site graph'}</button>
+      </form>
+      {error && <p className="kr-error">{error}</p>}
+      {result && (
+        <>
+          <p className="kr-banner">{result.disclaimer}</p>
+          {result.crawl?.message && <p className="kr-muted">{result.crawl.message}</p>}
+          <div className="kr-metrics">
+            <RatingCard title="Crawler authority" rating={result.crawler_authority} />
+            <RatingCard title="Internal site graph" rating={result.internal_graph_strength} />
+            <RatingCard title="Ahrefs Authority Score" rating={result.ahrefs_authority_score} />
+          </div>
+          <p className="kr-muted">{result.referring_ips?.message}</p>
+          <h3>Network</h3>
+          <p className="kr-network-legend">
+            <span className="kr-dot tracked" /> Tracked
+            <span className="kr-dot referring" /> Referring
+            <span className="kr-dot outbound" /> Outbound
+            <span className="kr-dot page" /> Internal page
+          </p>
+          <NetworkGraph nodes={network?.nodes} edges={network?.edges} />
+          <p className="kr-muted">
+            Nodes: {network?.counts?.nodes ?? 0}
+            {' · '}Edges: {network?.counts?.edges ?? 0}
+            {' · '}Referring domains: {network?.counts?.referring_domains ?? 0}
+            {' · '}Outbound domains: {network?.counts?.outbound_domains ?? 0}
+          </p>
+          <h3>Referring domains</h3>
+          {profile?.referring_domains?.length ? (
+            <div className="kr-table-wrap">
+              <table className="kr-table">
+                <thead>
+                  <tr>
+                    <th>Domain</th>
+                    <th>Inbound</th>
+                    <th>Dofollow</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {profile.referring_domains.map((row) => (
+                    <tr key={row.referring_domain}>
+                      <td>{row.referring_domain}</td>
+                      <td>{row.inbound_links}</td>
+                      <td>{row.dofollow_links}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <EmptyTable message="No referring domains in the crawler index yet." />
+          )}
+          <h3>Outbound domains</h3>
+          {profile?.outbound_domains?.length ? (
+            <div className="kr-table-wrap">
+              <table className="kr-table">
+                <thead>
+                  <tr>
+                    <th>Domain</th>
+                    <th>Outbound</th>
+                    <th>Nofollow</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {profile.outbound_domains.map((row) => (
+                    <tr key={row.domain}>
+                      <td>{row.domain}</td>
+                      <td>{row.outbound_links}</td>
+                      <td>{row.nofollow_links}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <EmptyTable message="No outbound domains in the crawler index yet." />
+          )}
+        </>
+      )}
+    </section>
+  )
 }
 
 function RiskOutreach() {
-  return <ModulePlaceholder title="Backlink Risk & Outreach" items={[
-    'Flag risky links for human review and manage outreach prospects.',
-    'A flagged link queues a review. It cannot trigger removal or outreach without approval.',
-  ]} />
+  const [domain, setDomain] = useState('')
+  const [report, setReport] = useState(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [manual, setManual] = useState({ source_url: '', target_url: '', notes: '' })
+  const [approveChoice, setApproveChoice] = useState({})
+  async function loadReport(value) {
+    setReport(await api(`/api/module-02/risk-outreach?domain=${encodeURIComponent(value)}`))
+  }
+  async function scan(event) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    try { setReport(await api('/api/module-02/risk-outreach/scan', { method: 'POST', body: JSON.stringify({ domain }) })) }
+    catch (err) { setError(err.message) } finally { setBusy(false) }
+  }
+  async function flagManual(event) {
+    event.preventDefault()
+    setError('')
+    try {
+      await api('/api/module-02/risk-outreach/flags', {
+        method: 'POST',
+        body: JSON.stringify({ domain, ...manual }),
+      })
+      setManual({ source_url: '', target_url: '', notes: '' })
+      await loadReport(domain)
+    } catch (err) { setError(err.message) }
+  }
+  async function decide(flag, decision) {
+    setError('')
+    try {
+      await api(`/api/module-02/risk-outreach/flags/${flag.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          decision,
+          action_type: decision === 'approved' ? (approveChoice[flag.id] || 'removal_review') : undefined,
+        }),
+      })
+      await loadReport(domain)
+    } catch (err) { setError(err.message) }
+  }
+  async function move(kind, row, stage) {
+    await api(`/api/module-02/risk-outreach/outreach/${kind}/${row.id}`, { method: 'PATCH', body: JSON.stringify({ stage }) })
+    await loadReport(domain)
+  }
+  async function closeAction(action) {
+    await api(`/api/module-02/risk-outreach/actions/${action.id}`, { method: 'PATCH', body: JSON.stringify({ status: 'done' }) })
+    await loadReport(domain)
+  }
+  const summary = report?.summary
+  const pipelines = report?.pipelines || {}
+  const mentionStages = ['open', 'contacted', 'replied', 'linked', 'dismissed']
+  const prospectStages = ['open', 'contacted', 'replied', 'placed', 'linked', 'dismissed']
+  const nextStage = (kind, status) => {
+    const stages = kind === 'mentions' ? mentionStages : prospectStages
+    const finalStages = ['linked', 'placed', 'dismissed']
+    if (finalStages.includes(status)) return null
+    return stages[stages.indexOf(status) + 1] || null
+  }
+  const renderPipeline = (kind, rows, stages) => (
+    <>
+      <p className="kr-muted">
+        {stages.map((stage) => `${stage}: ${(pipelines[kind] || {})[stage] || 0}`).join(' · ')}
+      </p>
+      {!rows.length && <p className="kr-muted">No rows yet. Find prospects in Unlinked Mentions first.</p>}
+      {rows.length > 0 && (
+        <div className="kr-table-wrap">
+        <table className="kr-table">
+          <thead><tr><th>Website</th><th>URL</th><th>Status</th><th>Action</th></tr></thead>
+          <tbody>
+            {rows.map((row) => {
+              const stage = nextStage(kind, row.status)
+              return (
+                <tr key={row.id}>
+                  <td>{kind === 'mentions' ? row.page_domain : row.source_domain}</td>
+                  <td className="kr-muted">{kind === 'mentions' ? row.page_url : row.source_url}</td>
+                  <td>{row.status}</td>
+                  <td>
+                    {stage && <button className="btn" type="button" onClick={() => move(kind, row, stage)}>Move to {stage}</button>}
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+        </div>
+      )}
+    </>
+  )
+  return (
+    <section className="kr-card">
+      <h2>Backlink Risk &amp; Outreach</h2>
+      <p className="kr-muted">
+        Risk signals flag links for human review. A flagged link is not automatically harmful, and it
+        cannot trigger removal or outreach without approval.
+      </p>
+      <form className="kr-simple" onSubmit={scan}>
+        <label className="kr-field">
+          <span>Your domain</span>
+          <input value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="python.org" />
+        </label>
+        <button className="btn pri" type="submit" disabled={busy || !domain.trim()}>{busy ? 'Scanning…' : 'Scan risk signals'}</button>
+      </form>
+      {error && <p className="kr-error">{error}</p>}
+      {report && (
+        <>
+          <p className="kr-banner">{report.disclaimer}</p>
+          {summary && (
+            <div className="kr-banner">
+              <strong>{summary.flags_pending} pending review{summary.flags_pending === 1 ? '' : 's'}</strong>
+              {' · '}approved {summary.flags_approved}, dismissed {summary.flags_dismissed}
+              {' · '}suggestions open {summary.actions_open}, done {summary.actions_done}
+            </div>
+          )}
+          <details className="kr-details">
+            <summary>Manually flag a link for review</summary>
+            <form className="kr-row" onSubmit={flagManual}>
+              <input value={manual.source_url} onChange={(e) => setManual({ ...manual, source_url: e.target.value })} placeholder="Source URL" />
+              <input value={manual.target_url} onChange={(e) => setManual({ ...manual, target_url: e.target.value })} placeholder="Target URL" />
+              <input value={manual.notes} onChange={(e) => setManual({ ...manual, notes: e.target.value })} placeholder="Why flag it? (optional)" />
+              <button className="btn" type="submit">Flag for review</button>
+            </form>
+          </details>
+          <h3>Review queue</h3>
+          {!report.flags.length && <p className="kr-muted">No flags yet. Run a risk scan or flag a link manually.</p>}
+          {report.flags.length > 0 && (
+            <div className="kr-table-wrap">
+            <table className="kr-table">
+              <thead><tr><th>Link</th><th>Signal</th><th>Detail</th><th>Status</th><th>Decision</th></tr></thead>
+              <tbody>
+                {report.flags.map((flag) => (
+                  <tr key={flag.id}>
+                    <td className="kr-muted">{flag.source_url} → {flag.target_url}</td>
+                    <td>{flag.flag_type}</td>
+                    <td className="kr-muted">{(report.flag_types || {})[flag.flag_type] || ''} {flag.notes ? `Notes: ${flag.notes}` : ''}</td>
+                    <td>{flag.status}</td>
+                    <td>
+                      {flag.status === 'pending' ? (
+                        <>
+                          <select value={approveChoice[flag.id] || 'removal_review'} onChange={(e) => setApproveChoice({ ...approveChoice, [flag.id]: e.target.value })}>
+                            <option value="removal_review">Removal review</option>
+                            <option value="outreach_opportunity">Outreach opportunity</option>
+                          </select>
+                          {' '}
+                          <button className="btn pri" type="button" onClick={() => decide(flag, 'approved')}>Approve</button>
+                          {' '}
+                          <button className="btn" type="button" onClick={() => decide(flag, 'dismissed')}>Dismiss</button>
+                        </>
+                      ) : (
+                        <span className="kr-muted">{flag.decided_at ? String(flag.decided_at).slice(0, 10) : ''}</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            </div>
+          )}
+          <h3>Approved actions (suggestions)</h3>
+          <p className="kr-muted">Approving a review only creates a tracked suggestion. Nothing is sent or removed automatically.</p>
+          {!report.actions.length && <p className="kr-muted">No suggestions yet. Approve a flagged review to create one.</p>}
+          {report.actions.length > 0 && (
+            <div className="kr-table-wrap">
+            <table className="kr-table">
+              <thead><tr><th>Type</th><th>Link</th><th>Notes</th><th>Status</th><th>Action</th></tr></thead>
+              <tbody>
+                {report.actions.map((action) => (
+                  <tr key={action.id}>
+                    <td>{action.action_type}</td>
+                    <td className="kr-muted">{action.source_url} → {action.target_url}</td>
+                    <td className="kr-muted">{action.notes || '—'}</td>
+                    <td>{action.status}</td>
+                    <td>{action.status === 'open' && <button className="btn" type="button" onClick={() => closeAction(action)}>Mark done</button>}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            </div>
+          )}
+          <h3>Outreach — unlinked mentions</h3>
+          {renderPipeline('mentions', report.mentions || [], mentionStages)}
+          <h3>Outreach — link prospects</h3>
+          {renderPipeline('prospects', report.prospects || [], prospectStages)}
+        </>
+      )}
+    </section>
+  )
 }
 
 function LinkReports() {
-  return <ModulePlaceholder title="Backlink & Link Building Reports" items={[
-    'Show backlink trends, indexed pages/outbound links, bulk analysis, and related profile reports.',
-    'Reconcile a bulk report against single-domain results for the same index snapshot.',
-  ]} />
+  const [domain, setDomain] = useState('')
+  const [report, setReport] = useState(null)
+  const [bulkText, setBulkText] = useState('')
+  const [bulk, setBulk] = useState(null)
+  const [compare, setCompare] = useState(null)
+  const [pair, setPair] = useState({ left: '', right: '' })
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  async function loadProfile(event) {
+    event?.preventDefault()
+    setBusy(true)
+    setError('')
+    try { setReport(await api(`/api/module-02/reports/profile?domain=${encodeURIComponent(domain.trim())}`)) }
+    catch (err) { setError(err.message) } finally { setBusy(false) }
+  }
+  async function runBulk(event) {
+    event.preventDefault()
+    setError('')
+    try { setBulk(await api('/api/module-02/reports/bulk', { method: 'POST', body: JSON.stringify({ domains: bulkText }) })) }
+    catch (err) { setError(err.message) }
+  }
+  async function runCompare(event) {
+    event.preventDefault()
+    setError('')
+    try {
+      setCompare(await api(
+        `/api/module-02/reports/compare?left=${encodeURIComponent(pair.left.trim())}&right=${encodeURIComponent(pair.right.trim())}`,
+      ))
+    } catch (err) { setError(err.message) }
+  }
+  function onCsvFile(event) {
+    const file = event.target.files?.[0]
+    if (!file) return
+    const reader = new FileReader()
+    reader.onload = () => setBulkText(String(reader.result || ''))
+    reader.readAsText(file)
+  }
+  const quality = report?.quality
+  return (
+    <section className="kr-card">
+      <h2>Backlink &amp; Link Building Reports</h2>
+      <p className="kr-muted">
+        Backlink trends, indexed pages, outbound links, bulk analysis, comparisons, and link data
+        quality. Single-domain and bulk reports always reconcile. If no Backlink Intelligence recheck
+        exists, both use the crawler index from a DR/UR or Authority crawl.
+      </p>
+      <form className="kr-simple" onSubmit={loadProfile}>
+        <label className="kr-field">
+          <span>Domain profile</span>
+          <input value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="python.org" />
+        </label>
+        <button className="btn pri" type="submit" disabled={busy || !domain.trim()}>{busy ? 'Loading…' : 'Show profile'}</button>
+      </form>
+      {error && <p className="kr-error">{error}</p>}
+      {report && (
+        <>
+          <p className="kr-banner">{report.disclaimer}</p>
+          <div className="kr-metrics">
+            <Metric label="Live links" value={report.profile.links_total} />
+            <Metric label="Internal" value={report.profile.scopes.internal} />
+            <Metric label="Outgoing" value={report.profile.scopes.outgoing} />
+            <Metric label="Inbound" value={report.profile.scopes.inbound} />
+            <Metric label="Dofollow" value={report.profile.link_types.dofollow} />
+            <Metric label="Nofollow" value={report.profile.link_types.nofollow} />
+            <Metric label="Broken" value={report.profile.broken} />
+            <Metric label="Linked domains (out)" value={report.profile.linked_domains.outgoing} />
+          </div>
+          <h3>Recheck trend (from stored snapshots)</h3>
+          {!report.trend.length && <p className="kr-muted">No rechecks yet. Run a Backlink Intelligence recheck to start the trend.</p>}
+          {report.trend.length > 0 && (
+            <div className="kr-table-wrap">
+            <table className="kr-table">
+              <thead><tr><th>Date</th><th>New</th><th>Lost</th><th>Broken</th><th>Gap keywords</th></tr></thead>
+              <tbody>
+                {report.trend.map((row) => (
+                  <tr key={row.date}><td>{row.date}</td><td>{row.new}</td><td>{row.lost}</td><td>{row.broken}</td><td>{row.gaps}</td></tr>
+                ))}
+              </tbody>
+            </table>
+            </div>
+          )}
+          {quality && (
+            <>
+              <h3>Link data quality</h3>
+              <div className="kr-banner">
+                Index pages: {quality.index_pages ?? 'unavailable'} · Index links: {quality.index_links ?? 'unavailable'} ·
+                {' '}Indexed domains: {quality.index_domains ?? 'unavailable'} · Stored rows for {quality.domain}: {quality.stored_rows}
+                {' · '}Rechecks: {quality.rechecks}{quality.last_rec ? ` · Last recheck: ${String(quality.last_rec).slice(0, 16).replace('T', ' ')} (${quality.freshness})` : ' · never rechecked'}
+              </div>
+              <p className="kr-muted">{quality.limitations}</p>
+            </>
+          )}
+        </>
+      )}
+      <h3>Bulk analysis</h3>
+      <p className="kr-muted">Comma/newline separated domains or CSV (with or without a header). Each row reconciles with the single-domain report.</p>
+      <form onSubmit={runBulk}>
+        <textarea className="kr-textarea" rows="3" style={{ width: '100%' }} value={bulkText} onChange={(e) => setBulkText(e.target.value)} placeholder={'python.org\ndjangoproject.com\nrust-lang.org'} />
+        <div className="kr-row">
+          <input type="file" accept=".csv,text/csv" onChange={onCsvFile} />
+          <button className="btn pri" type="submit" disabled={!bulkText.trim()}>Run bulk report</button>
+        </div>
+      </form>
+      {bulk && (
+        <>
+          <p className="kr-banner">{bulk.disclaimer}</p>
+          <div className="kr-table-wrap">
+          <table className="kr-table">
+            <thead><tr><th>Domain</th><th>Links</th><th>Internal</th><th>Outgoing</th><th>Inbound</th><th>Dofollow</th><th>Nofollow</th><th>Broken</th><th>Lost</th><th>Rechecks</th></tr></thead>
+            <tbody>
+              {bulk.profiles.map((row) => (
+                <tr key={row.domain}>
+                  <td><strong>{row.domain}</strong></td>
+                  <td>{row.links_total}</td>
+                  <td>{row.scopes.internal}</td>
+                  <td>{row.scopes.outgoing}</td>
+                  <td>{row.scopes.inbound}</td>
+                  <td>{row.link_types.dofollow}</td>
+                  <td>{row.link_types.nofollow}</td>
+                  <td>{row.broken}</td>
+                  <td>{row.lost}</td>
+                  <td>{row.rechecks}{row.last_rec ? ` (${String(row.last_rec).slice(0, 10)})` : ''}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          </div>
+        </>
+      )}
+      <h3>Compare domains</h3>
+      <form className="kr-row" onSubmit={runCompare}>
+        <input value={pair.left} onChange={(e) => setPair({ ...pair, left: e.target.value })} placeholder="Left domain" />
+        <input value={pair.right} onChange={(e) => setPair({ ...pair, right: e.target.value })} placeholder="Right domain" />
+        <button className="btn" type="submit" disabled={!pair.left.trim() || !pair.right.trim()}>Compare</button>
+      </form>
+      {compare && (
+        <div className="kr-table-wrap">
+        <table className="kr-table">
+          <thead><tr><th>Metric</th><th>{compare.left.domain}</th><th>{compare.right.domain}</th></tr></thead>
+          <tbody>
+            <tr><td>Live links</td><td>{compare.left.links_total}</td><td>{compare.right.links_total}</td></tr>
+            <tr><td>Internal</td><td>{compare.left.scopes.internal}</td><td>{compare.right.scopes.internal}</td></tr>
+            <tr><td>Outgoing</td><td>{compare.left.scopes.outgoing}</td><td>{compare.right.scopes.outgoing}</td></tr>
+            <tr><td>Inbound</td><td>{compare.left.scopes.inbound}</td><td>{compare.right.scopes.inbound}</td></tr>
+            <tr><td>Dofollow / Nofollow</td><td>{compare.left.link_types.dofollow} / {compare.left.link_types.nofollow}</td><td>{compare.right.link_types.dofollow} / {compare.right.link_types.nofollow}</td></tr>
+            <tr><td>Broken</td><td>{compare.left.broken}</td><td>{compare.right.broken}</td></tr>
+            <tr><td>Lost</td><td>{compare.left.lost}</td><td>{compare.right.lost}</td></tr>
+          </tbody>
+        </table>
+        </div>
+      )}
+    </section>
+  )
 }
 
 const VIEW_COMPONENTS = {

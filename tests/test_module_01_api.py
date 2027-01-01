@@ -187,6 +187,336 @@ def test_keywords_volume_refresh_unavailable_without_google_ads(client, monkeypa
     assert "GOOGLE_ADS_DEVELOPER_TOKEN" in payload["message"]
 
 
+def test_keywords_volume_refresh_dataforseo_unavailable_without_credentials(client, monkeypatch):
+    monkeypatch.delenv("DATAFORSEO_LOGIN", raising=False)
+    monkeypatch.delenv("DATAFORSEO_PASSWORD", raising=False)
+    monkeypatch.delenv("DATAFORSEO_API_KEY", raising=False)
+    monkeypatch.delenv("DATAFORSEO_TOKEN", raising=False)
+    headers = auth_header(client)
+    response = client.post(
+        "/api/module-01/keywords/metrics/refresh-dataforseo",
+        json={"limit": 10},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "unavailable"
+    assert payload["provider"] == "dataforseo"
+    assert payload["items"] == []
+    assert "not invented" in payload["message"]
+    assert "DATAFORSEO" in payload["message"]
+
+
+def test_dataforseo_parse_keyword_rows_measured_values():
+    from modules.module_01_keyword_research.shared_services.dataforseo_keywords import parse_dataforseo_keyword_rows
+
+    rows = parse_dataforseo_keyword_rows(
+        {
+            "status_code": 20000,
+            "tasks": [
+                {
+                    "status_code": 20000,
+                    "result": [
+                        {"keyword": "coffee beans", "search_volume": 49500, "cpc": 1.75},
+                        {"keyword": "no data", "search_volume": None, "cpc": None},
+                    ],
+                }
+            ],
+        }
+    )
+    assert len(rows) == 1
+    assert rows[0]["keyword"] == "coffee beans"
+    assert rows[0]["search_volume"] == 49500
+    assert rows[0]["cpc"] == 1.75
+    assert rows[0]["monthly_searches"] == []
+
+
+def test_dataforseo_parse_keeps_monthly_searches():
+    from modules.module_01_keyword_research.shared_services.dataforseo_keywords import parse_dataforseo_keyword_rows
+
+    rows = parse_dataforseo_keyword_rows(
+        {
+            "status_code": 20000,
+            "tasks": [
+                {
+                    "status_code": 20000,
+                    "result": [
+                        {
+                            "keyword": "running shoes",
+                            "search_volume": 301000,
+                            "cpc": 1.09,
+                            "monthly_searches": [
+                                {"year": 2026, "month": 11, "search_volume": 246000},
+                                {"year": 2026, "month": 12, "search_volume": 301000},
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    assert rows[0]["monthly_searches"][1]["search_volume"] == 301000
+
+
+def test_dataforseo_parse_labs_nested_keyword_info():
+    from modules.module_01_keyword_research.shared_services.dataforseo_keywords import parse_dataforseo_keyword_rows
+
+    rows = parse_dataforseo_keyword_rows(
+        {
+            "status_code": 20000,
+            "tasks": [
+                {
+                    "status_code": 20000,
+                    "result": [
+                        {
+                            "se_type": "google",
+                            "items": [
+                                {
+                                    "keyword": "coffee beans",
+                                    "keyword_info": {
+                                        "search_volume": 49500,
+                                        "cpc": 1.75,
+                                        "competition": 0.12,
+                                        "monthly_searches": [
+                                            {"year": 2026, "month": 12, "search_volume": 48000},
+                                        ],
+                                    },
+                                },
+                                {
+                                    "keyword_data": {
+                                        "keyword": "best coffee beans",
+                                        "keyword_info": {"search_volume": 12100, "cpc": 0.9},
+                                    }
+                                },
+                                {"keyword": "no data", "keyword_info": {"search_volume": None, "cpc": None}},
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    assert [row["keyword"] for row in rows] == ["coffee beans", "best coffee beans"]
+    assert rows[0]["search_volume"] == 49500
+    assert rows[0]["cpc"] == 1.75
+    assert rows[0]["source"] == "dataforseo_labs"
+    assert rows[0]["monthly_searches"][0]["search_volume"] == 48000
+    assert rows[1]["search_volume"] == 12100
+
+
+@pytest.mark.asyncio
+async def test_dataforseo_metrics_uses_labs_overview_and_cache(monkeypatch):
+    from modules.module_01_keyword_research.shared_services import dataforseo_keywords as dfs
+
+    dfs.reset_dataforseo_keyword_cache()
+    monkeypatch.setenv("DATAFORSEO_LOGIN", "login")
+    monkeypatch.setenv("DATAFORSEO_PASSWORD", "password")
+    monkeypatch.delenv("DATAFORSEO_USE_GOOGLE_ADS_KEYWORDS", raising=False)
+    posts: list[str] = []
+
+    async def fake_post(url, body, *, retries=0):
+        posts.append(url)
+        assert "keyword_overview" in url
+        assert body.get("include_serp_info") is False
+        return {
+            "status_code": 20000,
+            "tasks": [
+                {
+                    "status_code": 20000,
+                    "result": [
+                        {
+                            "items": [
+                                {
+                                    "keyword": "coffee beans",
+                                    "keyword_info": {"search_volume": 49500, "cpc": 1.75},
+                                }
+                            ]
+                        }
+                    ],
+                }
+            ],
+        }
+
+    monkeypatch.setattr(dfs, "_post_dataforseo", fake_post)
+    first = await dfs.fetch_dataforseo_keyword_metrics(["coffee beans"], market="US")
+    second = await dfs.fetch_dataforseo_keyword_metrics(["coffee beans"], market="US")
+    assert first[0]["search_volume"] == 49500
+    assert second[0]["search_volume"] == 49500
+    assert len(posts) == 1
+
+
+@pytest.mark.asyncio
+async def test_dataforseo_ideas_uses_labs_not_google_ads(monkeypatch):
+    from modules.module_01_keyword_research.shared_services import dataforseo_keywords as dfs
+
+    dfs.reset_dataforseo_keyword_cache()
+    monkeypatch.setenv("DATAFORSEO_LOGIN", "login")
+    monkeypatch.setenv("DATAFORSEO_PASSWORD", "password")
+    monkeypatch.delenv("DATAFORSEO_USE_GOOGLE_ADS_KEYWORDS", raising=False)
+    posts: list[str] = []
+
+    async def fake_post(url, body, *, retries=0):
+        posts.append(url)
+        if "keywords_data/google_ads" in url:
+            raise AssertionError("Google Ads Keywords Data must not run by default")
+        return {
+            "status_code": 20000,
+            "tasks": [
+                {
+                    "status_code": 20000,
+                    "result": [
+                        {
+                            "items": [
+                                {
+                                    "keyword": "buy coffee beans",
+                                    "keyword_info": {"search_volume": 2400, "cpc": 0.8},
+                                }
+                            ]
+                        }
+                    ],
+                }
+            ],
+        }
+
+    monkeypatch.setattr(dfs, "_post_dataforseo", fake_post)
+    lookup = await dfs.dataforseo_keyword_ideas_lookup(["coffee beans"], limit=20, market="US")
+    cached = await dfs.dataforseo_keyword_ideas_lookup(["coffee beans"], limit=20, market="US")
+    assert lookup["status"] == "available"
+    assert lookup["source"] == "dataforseo_labs_keyword_ideas"
+    assert lookup["items"][0]["search_volume"] == 2400
+    assert cached["items"][0]["keyword"] == "buy coffee beans"
+    assert posts == [dfs.DATAFORSEO_LABS_IDEAS_URL]
+
+
+def test_dataforseo_parse_keyword_difficulty_measured_values():
+    from modules.module_01_keyword_research.shared_services.dataforseo_keywords import (
+        parse_dataforseo_keyword_difficulty,
+    )
+
+    rows = parse_dataforseo_keyword_difficulty(
+        {
+            "status_code": 20000,
+            "tasks": [
+                {
+                    "status_code": 20000,
+                    "result": [
+                        {
+                            "items": [
+                                {"keyword": "coffee beans", "keyword_difficulty": 38},
+                                {"keyword": "no data", "keyword_difficulty": None},
+                            ]
+                        }
+                    ],
+                }
+            ],
+        }
+    )
+    assert len(rows) == 1
+    assert rows[0]["keyword"] == "coffee beans"
+    assert rows[0]["difficulty"] == 38
+    assert rows[0]["difficulty_status"] == "available"
+
+
+def test_keywords_volume_refresh_stores_mocked_dataforseo_metrics(client, monkeypatch):
+    monkeypatch.setenv("DATAFORSEO_LOGIN", "login")
+    monkeypatch.setenv("DATAFORSEO_PASSWORD", "password")
+
+    async def fake_lookup(keywords):
+        return {
+            "status": "available",
+            "provider": "dataforseo",
+            "items": [
+                {
+                    "keyword": keywords[0],
+                    "search_volume": 880,
+                    "cpc": 0.42,
+                }
+            ],
+        }
+
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.keywords_explorer.service.dataforseo_configured",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.keywords_explorer.service.dataforseo_keyword_metrics_lookup",
+        fake_lookup,
+    )
+    headers = auth_header(client)
+    saved = client.post(
+        "/api/module-01/keywords",
+        json={"keyword": "coffee beans", "market": "default", "language": "en"},
+        headers=headers,
+    )
+    assert saved.status_code == 200
+    refreshed = client.post(
+        "/api/module-01/keywords/metrics/refresh-dataforseo",
+        json={"keyword_ids": [saved.json()["id"]], "limit": 10},
+        headers=headers,
+    )
+    assert refreshed.status_code == 200
+    payload = refreshed.json()
+    assert payload["status"] == "ok"
+    assert payload["provider"] == "dataforseo"
+    assert payload["count"] == 1
+    assert payload["items"][0]["search_volume"] == 880
+    assert payload["items"][0]["cpc"] == 0.42
+
+
+def test_magic_tool_stores_mocked_dataforseo_ideas(client, monkeypatch):
+    async def fake_ideas(keywords, limit=100, market=None):
+        seed = keywords[0]
+        return {
+            "status": "available",
+            "provider": "dataforseo",
+            "items": [
+                {"keyword": seed, "search_volume": 49500, "cpc": 1.2},
+                {"keyword": f"buy {seed}", "search_volume": 2400, "cpc": 0.8},
+            ],
+        }
+
+    async def fake_kd(keywords, market=None):
+        return {
+            "status": "available",
+            "provider": "dataforseo",
+            "items": [
+                {
+                    "keyword": keyword,
+                    "difficulty": 41,
+                    "difficulty_method": "dataforseo_labs_google_bulk_keyword_difficulty",
+                }
+                for keyword in keywords
+            ],
+        }
+
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.service.dataforseo_configured",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.keywords_explorer.service.dataforseo_configured",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.keywords_explorer.service.dataforseo_keyword_ideas_lookup",
+        fake_ideas,
+    )
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.keywords_explorer.service.dataforseo_keyword_difficulty_lookup",
+        fake_kd,
+    )
+    response = client.get("/api/module-01/magic-tool", params={"q": "coffee beans", "mode": "matching"})
+    assert response.status_code == 200
+    payload = response.json()
+    volumes = {item.get("search_volume") for item in payload["items"]}
+    assert 49500 in volumes
+    assert payload.get("volume_provider") == "dataforseo"
+    measured = [item for item in payload["items"] if item.get("search_volume") is not None]
+    assert measured
+    assert all(item.get("search_volume") is not None for item in measured)
+    assert any(item.get("difficulty") == 41 for item in payload["items"])
+
+
 def test_google_ads_parse_keyword_ideas_measured_values():
     from modules.module_01_keyword_research.shared_services.google_ads import parse_keyword_ideas
 
@@ -610,3 +940,342 @@ def test_personal_kd_history_supports_prioritization(client):
     )
     assert unknown.status_code == 200
     assert unknown.json()["items"] == []
+
+
+def test_dataforseo_parse_organic_serp_rows():
+    from modules.module_01_keyword_research.shared_services.dataforseo_serp import parse_dataforseo_organic
+
+    parsed = parse_dataforseo_organic(
+        {
+            "status_code": 20000,
+            "tasks": [
+                {
+                    "status_code": 20000,
+                    "result": [
+                        {
+                            "items": [
+                                {
+                                    "type": "organic",
+                                    "rank_group": 1,
+                                    "url": "https://coffee.example/beans",
+                                    "title": "Coffee beans",
+                                    "description": "Fresh beans",
+                                    "domain": "coffee.example",
+                                },
+                                {"type": "people_also_ask", "title": "What are coffee beans?"},
+                            ]
+                        }
+                    ],
+                }
+            ],
+        },
+        query="coffee beans",
+    )
+    assert parsed["status"] == "available"
+    assert parsed["provider"] == "dataforseo"
+    assert parsed["organic_results"][0]["position"] == 1
+    assert parsed["organic_results"][0]["url"] == "https://coffee.example/beans"
+    assert parsed["related_questions"][0]["question"] == "What are coffee beans?"
+
+
+def test_dataforseo_parse_maps_rows():
+    from modules.module_01_keyword_research.shared_services.dataforseo_serp import parse_dataforseo_maps
+
+    parsed = parse_dataforseo_maps(
+        {
+            "status_code": 20000,
+            "tasks": [
+                {
+                    "status_code": 20000,
+                    "result": [
+                        {
+                            "items": [
+                                {
+                                    "rank_group": 2,
+                                    "title": "Little Italy Pizza",
+                                    "url": "https://www.littleitalypizza.com/",
+                                    "domain": "littleitalypizza.com",
+                                    "address": "New York",
+                                }
+                            ]
+                        }
+                    ],
+                }
+            ],
+        },
+        query="pizza",
+    )
+    assert parsed["status"] == "available"
+    assert parsed["local_results"][0]["position"] == 2
+    assert parsed["local_results"][0]["website"] == "https://www.littleitalypizza.com/"
+
+
+def test_rank_tracker_uses_mocked_dataforseo_organic(client, monkeypatch):
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.service.ranking_source_available",
+        lambda: True,
+    )
+
+    async def fake_organic(q, **kwargs):
+        return {
+            "status": "available",
+            "provider": "dataforseo",
+            "organic_results": [
+                {
+                    "position": 4,
+                    "title": "Coffee",
+                    "url": "https://coffee.example/beans",
+                    "domain": "coffee.example",
+                }
+            ],
+            "features": ["people_also_ask"],
+            "featured_snippet": False,
+            "local_pack": False,
+        }
+
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.service.live_google_organic",
+        fake_organic,
+    )
+    headers = auth_header(client)
+    project_id = client.post(
+        "/api/module-01/rank-tracker/projects",
+        json={"domain": "coffee.example", "country": "US", "language": "en", "device": "desktop"},
+        headers=headers,
+    ).json()["id"]
+    client.post(
+        f"/api/module-01/rank-tracker/projects/{project_id}/keywords",
+        json={"keyword": "coffee beans"},
+        headers=headers,
+    )
+    checked = client.post(f"/api/module-01/rank-tracker/projects/{project_id}/check", headers=headers)
+    assert checked.status_code == 200
+    payload = checked.json()
+    assert payload["status"] == "ok"
+    assert payload["source"] == "dataforseo"
+    assert payload["results"][0]["position"] == 4
+    assert payload["results"][0]["ranking_url"] == "https://coffee.example/beans"
+
+
+def test_map_rank_uses_mocked_dataforseo_maps(client, monkeypatch):
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.service.maps_source_available",
+        lambda: True,
+    )
+
+    async def fake_maps(q, *, latitude, longitude, zoom="15.1z"):
+        return {
+            "status": "available",
+            "provider": "dataforseo",
+            "local_results": [
+                {
+                    "position": 3,
+                    "title": "Little Italy Pizza",
+                    "website": "https://www.littleitalypizza.com/",
+                    "domain": "littleitalypizza.com",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.service.live_google_maps",
+        fake_maps,
+    )
+    headers = auth_header(client)
+    created = client.post(
+        "/api/module-01/map-rank/projects",
+        json={
+            "keyword": "pizza",
+            "latitude": 40.7455096,
+            "longitude": -74.0083012,
+            "radius_km": 2,
+            "grid_size": 3,
+            "domain": "littleitalypizza.com",
+            "business_name": "Little Italy Pizza",
+        },
+        headers=headers,
+    ).json()
+    checked = client.post(
+        f"/api/module-01/map-rank/projects/{created['id']}/check",
+        json={"keyword": "pizza"},
+        headers=headers,
+    )
+    assert checked.status_code == 200
+    payload = checked.json()
+    assert payload["ranked_cells"] == 9
+    assert all(cell["position"] == 3 for cell in payload["cells"])
+    assert all(cell["source"] == "dataforseo_google_maps" for cell in payload["cells"])
+
+
+@pytest.mark.asyncio
+async def test_cannibalization_overlays_mocked_dataforseo_positions(client, monkeypatch):
+    from tests.test_module_01_verification import seed_page
+
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.service.ranking_source_available",
+        lambda: True,
+    )
+
+    async def fake_organic(q, **kwargs):
+        return {
+            "status": "available",
+            "provider": "dataforseo",
+            "organic_results": [
+                {
+                    "position": 6,
+                    "url": "https://coffee.example/beans",
+                    "domain": "coffee.example",
+                },
+                {
+                    "position": 11,
+                    "url": "https://coffee.example/best-beans",
+                    "domain": "coffee.example",
+                },
+            ],
+        }
+
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.service.live_google_organic",
+        fake_organic,
+    )
+    headers = auth_header(client)
+    await seed_page(
+        "https://coffee.example/beans",
+        "coffee.example",
+        "Best Coffee Beans Guide",
+        "<html><body><h1>Best Coffee Beans</h1><p>Buy arabica coffee beans for espresso.</p></body></html>",
+        {"h1": ["Best Coffee Beans"], "h2": ["Arabica coffee beans"]},
+    )
+    await seed_page(
+        "https://coffee.example/best-beans",
+        "coffee.example",
+        "Best Coffee Beans Review",
+        "<html><body><h1>Best Coffee Beans Review</h1><p>Compare the best coffee beans for home espresso.</p></body></html>",
+        {"h1": ["Best Coffee Beans Review"], "h2": ["Coffee beans comparison"]},
+    )
+    response = client.post("/api/module-01/cannibalization/run", json={"domain": "coffee.example"}, headers=headers)
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["count"] >= 1
+    ranked = [
+        url
+        for case in payload["cases"]
+        for url in case["competing_urls"]
+        if url.get("ranking_position") is not None
+    ]
+    assert ranked
+    positions = {url["url"]: url["ranking_position"] for url in ranked}
+    assert positions.get("https://coffee.example/beans") == 6 or 6 in positions.values()
+
+
+def test_integrations_mark_serp_and_maps_connected_from_dataforseo(client, monkeypatch):
+    monkeypatch.setenv("DATAFORSEO_LOGIN", "login")
+    monkeypatch.setenv("DATAFORSEO_PASSWORD", "password")
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.integrations.dataforseo_configured",
+        lambda: True,
+    )
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.integrations.serpapi_configured",
+        lambda: False,
+    )
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.integrations.maps_configured",
+        lambda: False,
+    )
+    payload = client.get("/api/module-01/integrations").json()
+    assert payload["providers"]["serp_rankings"]["connected"] is True
+    assert payload["providers"]["google_maps_rankings"]["connected"] is True
+    assert payload["providers"]["dataforseo_keyword_volume"]["connected"] is True
+
+
+def test_personal_kd_ranking_strength_uses_live_serp(client, monkeypatch):
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.service.ranking_source_available",
+        lambda: True,
+    )
+
+    async def fake_organic(q, **kwargs):
+        return {
+            "status": "available",
+            "provider": "dataforseo",
+            "organic_results": [
+                {
+                    "position": 5,
+                    "title": "Coffee",
+                    "url": "https://coffee.example/beans",
+                    "domain": "coffee.example",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.service.live_google_organic",
+        fake_organic,
+    )
+    headers = auth_header(client)
+    response = client.post(
+        "/api/module-01/personal-kd",
+        json={"domain": "coffee.example", "keyword": "coffee beans"},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["site_inputs"]["latest_rank_position"] == 5
+    assert payload["site_inputs"]["ranking_status"] == "ranked"
+    assert payload["site_inputs"]["ranking_source"] == "dataforseo"
+    assert payload["factors"]["ranking_strength"]["status"] == "measured"
+    assert payload["factors"]["ranking_strength"]["value"] == 84.0
+
+
+def test_personal_kd_ranking_strength_not_in_top_results(client, monkeypatch):
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.service.ranking_source_available",
+        lambda: True,
+    )
+
+    async def fake_organic(q, **kwargs):
+        return {
+            "status": "available",
+            "provider": "serpapi",
+            "organic_results": [
+                {"position": 1, "url": "https://other.example/", "domain": "other.example"},
+            ],
+        }
+
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.service.live_google_organic",
+        fake_organic,
+    )
+    headers = auth_header(client)
+    payload = client.post(
+        "/api/module-01/personal-kd",
+        json={"domain": "coffee.example", "keyword": "coffee beans"},
+        headers=headers,
+    ).json()
+    assert payload["site_inputs"]["ranking_status"] == "not_in_top_results"
+    assert payload["factors"]["ranking_strength"]["status"] == "measured"
+    assert payload["factors"]["ranking_strength"]["value"] == 0.0
+
+
+def test_personal_kd_ranking_strength_stays_unavailable_without_live_rows(client, monkeypatch):
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.service.ranking_source_available",
+        lambda: True,
+    )
+
+    async def fake_organic(q, **kwargs):
+        return {"status": "unavailable", "provider": "dataforseo", "organic_results": []}
+
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.service.live_google_organic",
+        fake_organic,
+    )
+    headers = auth_header(client)
+    payload = client.post(
+        "/api/module-01/personal-kd",
+        json={"domain": "coffee.example", "keyword": "coffee beans"},
+        headers=headers,
+    ).json()
+    assert payload["factors"]["ranking_strength"]["status"] == "unavailable"
+    assert payload["factors"]["ranking_strength"]["value"] is None

@@ -30,7 +30,10 @@ async def add_gsc_property(payload: GscPropertyRequest, user: dict[str, Any] = D
     property_url = payload.property_url.strip()
     if not property_url:
         raise HTTPException(status_code=400, detail="property_url is required")
-    return await get_module_repository().upsert_gsc_property(str(user["id"]), property_url, "disconnected")
+    from modules.module_01_keyword_research.shared_services.google_search_console import gsc_configured
+
+    status = "connected" if gsc_configured() else "disconnected"
+    return await get_module_repository().upsert_gsc_property(str(user["id"]), property_url, status)
 
 
 @router.post("/ctr")
@@ -53,6 +56,21 @@ async def import_gsc_rows(
     try:
         return await get_keyword_research_service().import_gsc_rows(
             property_id, str(user["id"]), payload.rows, payload.source, payload.totals
+        )
+    except Module01Error as exc:
+        raise http_error(exc) from exc
+
+
+@router.post("/properties/{property_id}/refresh")
+async def refresh_gsc_rows(
+    property_id: str,
+    start: str | None = None,
+    end: str | None = None,
+    user: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    try:
+        return await get_keyword_research_service().refresh_gsc_metrics(
+            property_id, str(user["id"]), start=start, end=end
         )
     except Module01Error as exc:
         raise http_error(exc) from exc

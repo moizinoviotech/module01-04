@@ -446,6 +446,39 @@ def test_alert_threshold_crossing_notifies_once(client):
     assert len(events) == 3
 
 
+def test_strategy_from_list_clusters_saved_keywords(client):
+    headers = auth_header(client)
+    first = client.post("/api/module-01/keywords", json={"keyword": "coffee beans"}).json()
+    second = client.post("/api/module-01/keywords", json={"keyword": "best coffee beans"}).json()
+    created = client.post("/api/module-01/lists", json={"name": "Coffee list"}, headers=headers).json()
+    client.post(f"/api/module-01/lists/{created['id']}/items", json={"keyword_id": first["id"]}, headers=headers)
+    client.post(f"/api/module-01/lists/{created['id']}/items", json={"keyword_id": second["id"]}, headers=headers)
+    listed = client.get("/api/module-01/lists", headers=headers).json()
+    coffee_list = next(item for item in listed["items"] if item["id"] == created["id"])
+    assert coffee_list["item_count"] == 2
+    built = client.post(
+        "/api/module-01/strategies/from-list",
+        json={"list_id": created["id"], "name": "Coffee plan"},
+        headers=headers,
+    )
+    assert built.status_code == 200
+    payload = built.json()
+    assert payload["name"] == "Coffee plan"
+    assert payload["clusters"]
+    stored_ids = {
+        str(item.get("keyword_id"))
+        for cluster in payload["clusters"]
+        for item in cluster.get("items") or []
+    }
+    assert first["id"] in stored_ids
+    assert second["id"] in stored_ids
+    for cluster in payload["clusters"]:
+        for item in cluster.get("items") or []:
+            keyword = item.get("keyword") or {}
+            assert keyword.get("search_volume") is None
+            assert keyword.get("cpc") is None
+
+
 def test_lists_strategy_move_does_not_change_metrics(client):
     headers = auth_header(client)
     saved = client.post("/api/module-01/keywords", json={"keyword": "coffee beans"})
@@ -634,6 +667,64 @@ def test_gsc_import_reports_and_hidden_queries(client):
         headers=headers,
     )
     assert rejected.status_code == 400
+
+
+def test_gsc_refresh_without_credentials_stays_unavailable(client):
+    headers = auth_header(client)
+    prop = client.post(
+        "/api/module-01/gsc/properties",
+        json={"property_url": "https://coffee.example/"},
+        headers=headers,
+    )
+    assert prop.status_code == 200
+    refreshed = client.post(
+        f"/api/module-01/gsc/properties/{prop.json()['id']}/refresh",
+        headers=headers,
+    )
+    assert refreshed.status_code == 200
+    payload = refreshed.json()
+    assert payload["status"] == "unavailable"
+    assert payload["imported"] == 0
+    assert "not invented" in (payload.get("message") or "").lower()
+    status = client.get("/api/module-01/gsc/status", headers=headers).json()
+    assert status["connected"] is False
+
+
+def test_explorer_overview_uses_imported_gsc_clicks(client):
+    headers = auth_header(client)
+    saved = client.post("/api/module-01/keywords", json={"keyword": "coffee beans"})
+    assert saved.status_code == 200
+    keyword_id = saved.json()["id"]
+    prop = client.post(
+        "/api/module-01/gsc/properties",
+        json={"property_url": "https://coffee.example/"},
+        headers=headers,
+    ).json()
+    imported = client.post(
+        f"/api/module-01/gsc/properties/{prop['id']}/import",
+        json={
+            "source": "authorized_gsc_export",
+            "totals": {"clicks": 20, "impressions": 1000},
+            "rows": [
+                {
+                    "observed_date": "2026-12-01",
+                    "query": "coffee beans",
+                    "clicks": 20,
+                    "impressions": 1000,
+                }
+            ],
+        },
+        headers=headers,
+    )
+    assert imported.status_code == 200
+    overview = client.get(f"/api/module-01/keywords/{keyword_id}/overview")
+    assert overview.status_code == 200
+    payload = overview.json()
+    assert payload["clicks"] == 20
+    assert payload["search_volume"] is None
+    assert payload["cpc"] is None
+    assert payload["serp"]["status"] == "unavailable"
+    assert payload["serp"]["disclaimer"]
 
 
 def test_analytics_funnel_and_ga_separation(client):

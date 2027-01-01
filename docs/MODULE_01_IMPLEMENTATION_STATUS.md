@@ -1,6 +1,6 @@
 # Module 01 — Keyword Research implementation status
 
-Last updated: 2026-12-30
+Last updated: 2026-12-31
 
 ## Architecture
 
@@ -32,15 +32,15 @@ Public API paths were preserved:
 
 | ID | Feature | Implemented | Tested | Verified | Missing / blocked |
 |---|---|---|---|---|---|
-| AH-I03 | Keywords Explorer | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Volume and CPC fill from Google Ads Keyword Planner when the developer token, customer ID, and OAuth credentials are set. Clicks, traffic potential, and SERP stay unavailable without their own sources. Device-specific demand metrics are unavailable. |
-| AH-I04 | Rank Tracker | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Tracker workflow is complete. New live Google checks are blocked because `SERP_API_KEY` is empty. Stored earlier checks can still display. |
+| AH-I03 | Keywords Explorer | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Ideas, volume, CPC, and Keyword Difficulty come from DataForSEO when credentials are set. Google Ads Keyword Planner remains an extra volume/CPC path. Clicks and traffic potential stay unavailable without GSC. Device-specific demand metrics are unavailable. DataForSEO Labs KD stays empty if the account has no credit. |
+| AH-I04 | Rank Tracker | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live Google positions use SerpAPI first, then DataForSEO `serp/google/organic/live/regular`. Missing ranks stay unavailable and are not invented. |
 | AH-I09 | GSC Insights | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live GSC OAuth blocked. CTR and hidden-query math work on supplied/imported rows. |
 | AH-I09 | Web Analytics | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | First-party events work independently of GA. Live GA import blocked. |
-| SE-M01 | Personal Keyword Difficulty | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live Intel run measured topical, ranking, internal-link, and backlink signals. Ranking strength still depends on a stored Rank Tracker check for that domain and keyword. |
-| SE-M02 | Cannibalization Report | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Crawl follows same-domain links and keeps the requested path. Detection ignores shared brand titles, repeated storefront title templates, footer headings, and leftover site tokens. Live `rust-lang.org` / `intel.com` / `apple.com` return 0 cases. `python.org` returns the Windows/macOS/Android/iOS release pages for `python releases`. Live `https://www.mi.com/us/` indexed 21 pages and returned the overlapping TV Stick product pages. Competing-URL ranks stay unavailable until Rank Tracker has a matching stored ranking URL. |
-| SE-M07 | Map Rank Tracker | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live Maps checks use SerpAPI Google Maps when `SERP_API_KEY` is set. Current key is empty, so cells stay `unavailable`. |
-| SE-I03 | Keyword Research / Strategy | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Volume/CPC filters now run in the backend. Live keywords currently have NULL volume/CPC, so min volume/CPC filters return an empty set unless NULL-as-zero is selected. |
-| SE-I04 | Position Tracking / AI visibility | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | AI monitoring provider blocked. Mentions stay separate from Google rankings. |
+| SE-M01 | Personal Keyword Difficulty | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | General KD overlays DataForSEO Labs KD when available. Ranking strength still depends on a stored Rank Tracker check for that domain and keyword. |
+| SE-M02 | Cannibalization Report | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Crawler overlap detection is unchanged. Competing-URL ranks overlay from stored Rank Tracker rows, then live Google organic (SerpAPI, then DataForSEO). Positions stay unavailable if neither source returns a match. |
+| SE-M07 | Map Rank Tracker | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Live Maps checks use SerpAPI Google Maps first, then DataForSEO `serp/google/maps/live/advanced`. Missing cells stay `unavailable`. |
+| SE-I03 | Keyword Research / Strategy | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Magic Tool uses DataForSEO keyword ideas, volume, CPC, and KD. NULL volume/CPC/KD stay empty unless NULL-as-zero is selected. Google Ads endpoints stay unchanged. |
+| SE-I04 | Position Tracking / AI visibility | Yes | Isolated fixtures + live API/UI | Browser, API, and tests | Google positions share the AH-I04 live SERP path (SerpAPI, then DataForSEO). AI mentions stay separate from Google rankings and still need Gemini or SerpAPI AI answers. |
 
 Do not treat isolated fixture results as live Google, GSC, GA, Maps, or AI measurements.
 
@@ -118,6 +118,7 @@ No tests were skipped or removed to hide the Playwright failure. That failure wa
 - Invalid domain discovery showed `Invalid domain`.
 - `sap.com` discovery returned the honest no-crawler-data message.
 - Rank Tracker created a mobile project, stored a pending keyword, and a live check reported unavailable positions.
+- 2026-12-31: Rank Tracker, Map Rank Tracker, Cannibalization, and Strategy Builder are wired to DataForSEO according to each service. Integrations report SERP, Maps, and DataForSEO connected. Live DataForSEO Labs/SERP/Maps rows stay empty when the account has no credit.
 - GSC Insights showed disconnected status and calculated CTR 2% from 20 clicks / 1000 impressions.
 - Web Analytics recorded a first-party page view. Live GA4 fetch is wired and stays disconnected until GA credentials are present.
 - Personal KD listed missing signals for a domain with no indexed pages.
@@ -131,9 +132,8 @@ No tests were skipped or removed to hide the Playwright failure. That failure wa
 
 - Google Search Console OAuth
 - Google Analytics import (live GA4 fetch is wired; credentials are not in `.env` yet)
-- Google SERP / ranking provider (`SERP_API_KEY` empty on 2026-12-30)
-- Google Maps ranking provider (same `SERP_API_KEY`; live fetch is wired and waits for the key)
-- AI search monitoring provider
+- DataForSEO Labs Keyword Difficulty / some live SERP and Maps tasks if the DataForSEO account has no credit (HTTP 402). Rank Tracker and Maps prefer SerpAPI when `SERP_API_KEY` is set.
+- AI search monitoring stays on Gemini / SerpAPI AI answers; it does not use DataForSEO
 
 These adapters report `disconnected` or `unavailable` and never invent data.
 
@@ -151,5 +151,5 @@ python -m playwright install chromium
 4. The shared crawler remains independent and functional.
 5. Module 01 APIs and frontend work against the current package.
 6. Postgres integration works for the application project `fxoiduajfccumssiyfvg`.
-7. Available tests were executed. Live Google/GSC/GA/Maps/AI measurements remain blocked by missing authorized sources.
+7. Available tests were executed. Live Google ranks/Maps can come from SerpAPI or DataForSEO. GSC/GA remain blocked without OAuth. DataForSEO Labs/SERP/Maps stay empty without account credit.
 8. Module 02 was not started.

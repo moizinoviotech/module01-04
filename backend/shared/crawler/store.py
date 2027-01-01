@@ -239,8 +239,55 @@ class MemoryStore:
                     target["inlink_count"] = int(target.get("inlink_count") or 0) + 1
             return deepcopy(record)
 
+    async def upsert_links_bulk(self, rows: list[dict[str, Any]]) -> int:
+        stored = 0
+        for row in rows:
+            source = str(row.get("source_url") or "")
+            target = str(row.get("target_url") or "")
+            if not source or not target:
+                continue
+            await self.upsert_link(source, target, **{key: value for key, value in row.items() if key not in {"source_url", "target_url"}})
+            stored += 1
+        return stored
+
     async def list_links(self) -> list[dict[str, Any]]:
         return [deepcopy(item) for item in self.links.values()]
+
+    async def list_links_for_host(self, host: str) -> list[dict[str, Any]]:
+        needle = (host or "").lower().removeprefix("www.")
+        rows = []
+        for item in self.links.values():
+            source = str(item.get("source_url") or "").lower()
+            target = str(item.get("target_url") or "").lower()
+            if needle and (needle in source or needle in target):
+                rows.append(deepcopy(item))
+        return rows
+
+    async def list_urls_for_host(self, host: str) -> list[dict[str, Any]]:
+        needle = (host or "").lower().removeprefix("www.")
+        return [
+            deepcopy(item)
+            for item in self.urls.values()
+            if needle and needle in str(item.get("hostname") or item.get("normalized_url") or "").lower()
+        ]
+
+    async def list_pages_meta_for_host(self, host: str) -> list[dict[str, Any]]:
+        urls = {str(row.get("id")): row for row in await self.list_urls_for_host(host)}
+        rows = []
+        for page in self.pages.values():
+            url_row = urls.get(str(page.get("url_id") or ""))
+            if not url_row:
+                continue
+            rows.append(
+                {
+                    "url_id": page.get("url_id"),
+                    "http_status": page.get("http_status"),
+                    "title": page.get("title"),
+                    "final_url": page.get("final_url"),
+                    "canonical_url": page.get("canonical_url"),
+                }
+            )
+        return rows
 
     async def add_snapshot(self, **fields: Any) -> dict[str, Any]:
         async with self._lock:
@@ -669,8 +716,89 @@ class PostgresStore:
             row.pop("inserted", None)
         return row or {"source_url": source_url, "target_url": target_url, **fields}
 
+    async def upsert_links_bulk(self, rows: list[dict[str, Any]]) -> int:
+        payload = [
+            row
+            for row in rows
+            if row.get("source_url") and row.get("target_url")
+        ]
+        if not payload:
+            return 0
+
+        def _run() -> int:
+            stored = 0
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    for row in payload:
+                        cur.execute(
+                            """
+                            INSERT INTO links (source_url, target_url, anchor_text, rel, nofollow, is_internal)
+                            VALUES (%s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (source_url, target_url) DO UPDATE SET
+                                anchor_text = EXCLUDED.anchor_text,
+                                rel = EXCLUDED.rel,
+                                nofollow = EXCLUDED.nofollow,
+                                last_seen_at = NOW()
+                            RETURNING (xmax = 0) AS inserted, target_url
+                            """,
+                            (
+                                row["source_url"],
+                                row["target_url"],
+                                row.get("anchor_text"),
+                                row.get("rel"),
+                                bool(row.get("nofollow")),
+                                bool(row.get("is_internal")),
+                            ),
+                        )
+                        result = cur.fetchone() or {}
+                        if result.get("inserted"):
+                            cur.execute(
+                                "UPDATE urls SET inlink_count = inlink_count + 1, updated_at = NOW() WHERE normalized_url = %s",
+                                (row["target_url"],),
+                            )
+                        stored += 1
+                conn.commit()
+            return stored
+
+        return await asyncio.to_thread(_run)
+
     async def list_links(self) -> list[dict[str, Any]]:
         return await self._fetchall("SELECT * FROM links")
+
+    async def list_links_for_host(self, host: str) -> list[dict[str, Any]]:
+        needle = f"%{(host or '').lower().removeprefix('www.')}%"
+        return await self._fetchall(
+            """
+            SELECT * FROM links
+            WHERE source_url ILIKE %s OR target_url ILIKE %s
+            LIMIT 5000
+            """,
+            (needle, needle),
+        )
+
+    async def list_urls_for_host(self, host: str) -> list[dict[str, Any]]:
+        apex = (host or "").lower().removeprefix("www.")
+        return await self._fetchall(
+            """
+            SELECT * FROM urls
+            WHERE hostname = %s OR hostname LIKE %s
+            LIMIT 500
+            """,
+            (apex, f"%.{apex}"),
+        )
+
+    async def list_pages_meta_for_host(self, host: str) -> list[dict[str, Any]]:
+        apex = (host or "").lower().removeprefix("www.")
+        return await self._fetchall(
+            """
+            SELECT pages.url_id, pages.http_status, pages.title, pages.final_url, pages.canonical_url
+            FROM pages
+            JOIN urls ON urls.id = pages.url_id
+            WHERE urls.hostname = %s OR urls.hostname LIKE %s
+            LIMIT 500
+            """,
+            (apex, f"%.{apex}"),
+        )
 
     async def add_snapshot(self, **fields: Any) -> dict[str, Any]:
         row = await self._fetchone(

@@ -22,7 +22,7 @@ from modules.module_01_keyword_research.keywords_explorer.text_utils import (
 from urllib.parse import urlparse
 from shared.crawler.store import get_store
 
-_CACHE_TTL_SECONDS = 20.0
+_CACHE_TTL_SECONDS = 180.0
 
 
 def _memory_revision(store: Any) -> tuple[int, int, int, int] | None:

@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 BACKEND = Path(__file__).resolve().parents[1] / "backend"
 SHARED = BACKEND / "shared"
 MODULE_01 = BACKEND / "modules" / "module_01_keyword_research"
+MODULE_02 = BACKEND / "modules" / "module_02_backlinks"
 OLD_FEATURE_DIRS = [
     BACKEND / "features" / "keywords_explorer",
     BACKEND / "features" / "keyword_research",
@@ -56,6 +57,19 @@ def test_module_01_package_layout():
         assert (MODULE_01 / name).is_dir(), name
     assert (BACKEND / "shared" / "crawler").is_dir()
     assert (BACKEND / "modules" / "__init__.py").is_file()
+
+
+def test_module_02_package_layout():
+    required = [
+        "dr_ur",
+        "routes",
+    ]
+    assert MODULE_02.is_dir()
+    for name in required:
+        assert (MODULE_02 / name).is_dir(), name
+    for filename in ("routes.py", "service.py", "repository.py", "schemas.py", "ratings.py"):
+        assert (MODULE_02 / "dr_ur" / filename).is_file(), filename
+        assert not (MODULE_02 / filename).is_file(), filename
 
 
 def test_no_module_01_implementation_in_shared():
@@ -112,6 +126,15 @@ def test_module_01_imports_and_no_circular_import():
         "modules.module_01_keyword_research.map_rank_tracker.service",
         "modules.module_01_keyword_research.keyword_strategy.service",
         "modules.module_01_keyword_research.ai_visibility.service",
+        "modules.module_02_backlinks",
+        "modules.module_02_backlinks.routes",
+        "modules.module_02_backlinks.dr_ur.service",
+        "modules.module_02_backlinks.dr_ur.routes",
+        "modules.module_02_backlinks.shared.discover_backlinks",
+        "modules.module_02_backlinks.shared.discover_mentions",
+        "modules.module_02_backlinks.ahrefs.routes",
+        "modules.module_02_backlinks.authority.routes",
+        "modules.module_02_backlinks.authority.service",
         "shared.crawler.store",
         "main",
     ]
@@ -131,12 +154,29 @@ def test_fastapi_starts_and_registers_module_01_and_crawler_routes():
         "/api/module-01/keywords",
         "/api/module-01/rank-tracker/projects",
         "/api/module-01/gsc/status",
+        "/api/module-01/gsc/properties/{property_id}/refresh",
         "/api/module-01/analytics/sites",
         "/api/module-01/personal-kd",
         "/api/module-01/cannibalization",
         "/api/module-01/map-rank/projects",
         "/api/module-01/ai-visibility",
         "/api/module-01/magic-tool",
+        "/api/module-01/keywords/metrics/refresh-dataforseo",
+        "/api/module-02/health",
+        "/api/module-02/dr-ur",
+        "/api/module-02/dr-ur/compare",
+        "/api/module-02/dr-ur/history",
+        "/api/module-02/dr-ur/crawl",
+        "/api/module-02/ahrefs/status",
+        "/api/module-02/ahrefs/domain-rating",
+        "/api/module-02/ahrefs/url-rating",
+        "/api/module-02/ahrefs/backlinks",
+        "/api/module-02/ahrefs/backlinks-stats",
+        "/api/module-02/ahrefs/referring-domains",
+        "/api/module-02/ahrefs/refresh",
+        "/api/module-02/authority",
+        "/api/module-02/authority/crawl",
+        "/api/v1/backlinks/health",
         "/api/v1/keywords-explorer/health",
         "/api/v1/rank-tracker/health",
         "/api/v1/gsc-insights/health",
@@ -152,6 +192,8 @@ def test_fastapi_starts_and_registers_module_01_and_crawler_routes():
         "/api/v1/gsc-insights/health",
         "/api/v1/web-analytics/health",
         "/api/v1/local-seo/health",
+        "/api/module-02/health",
+        "/api/v1/backlinks/health",
     ]:
         response = client.get(health_path)
         assert response.status_code == 200
@@ -167,5 +209,6 @@ def test_old_module_01_feature_packages_are_not_registered():
     assert "features.web_analytics" not in source
     assert "features.local_seo" not in source
     assert "modules.module_01_keyword_research" in source
+    assert "modules.module_02_backlinks" in source
     for path in OLD_FEATURE_DIRS:
         assert not path.exists(), path

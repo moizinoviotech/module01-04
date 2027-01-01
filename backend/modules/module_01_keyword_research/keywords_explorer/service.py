@@ -33,6 +33,16 @@ from modules.module_01_keyword_research.keywords_explorer.repository import (
     get_keyword_repository,
 )
 from modules.module_01_keyword_research.keywords_explorer.search_intent import classify_intent
+from modules.module_01_keyword_research.shared_services.dataforseo_keywords import (
+    DATAFORSEO_DIFFICULTY_METHOD,
+    DataForSeoApiError,
+    dataforseo_configured,
+    dataforseo_keyword_difficulty_lookup,
+    dataforseo_keyword_ideas_lookup,
+    dataforseo_keyword_metrics_lookup,
+    dataforseo_missing_fields,
+    index_dataforseo_keyword_metrics,
+)
 from modules.module_01_keyword_research.shared_services.google_ads import (
     GoogleAdsApiError,
     google_ads_configured,
@@ -211,7 +221,14 @@ def _public_keyword(record: dict[str, Any]) -> dict[str, Any]:
         "serp_status": "unavailable",
         "difficulty": None if metrics.get("difficulty") is None else float(metrics.get("difficulty")),
         "difficulty_status": metrics.get("difficulty_status")
-        or ("estimated" if metrics.get("difficulty") is not None else "unavailable"),
+        or (
+            "available"
+            if metrics.get("difficulty") is not None
+            and str(metrics.get("difficulty_method") or "").startswith("dataforseo")
+            else "estimated"
+            if metrics.get("difficulty") is not None
+            else "unavailable"
+        ),
         "difficulty_method": metrics.get("difficulty_method"),
         "intent_explanation": intent.get("explanation")
         or classify_intent(str(record.get("keyword") or "")).get("explanation"),
@@ -236,6 +253,7 @@ class KeywordsExplorerService:
     def __init__(self) -> None:
         self.adapter = get_crawler_adapter()
         self._ready = False
+        self._dataforseo_imported: set[str] = set()
 
     @property
     def repo(self):
@@ -558,6 +576,7 @@ class KeywordsExplorerService:
         language: str = DEFAULT_LANGUAGE,
         limit: int = 50,
         domain: str | None = None,
+        allow_crawl: bool = True,
     ) -> dict[str, Any]:
         await self._ensure_ready()
         normalized = normalize_keyword(keyword)
@@ -588,7 +607,7 @@ class KeywordsExplorerService:
                 include_subdomains=include_subdomains,
                 path="",
             )
-            if not domain_pages and auto_crawl_enabled():
+            if not domain_pages and allow_crawl and auto_crawl_enabled():
                 crawl_info = await crawl_for_keyword(normalized, domain_url=str(parsed["start_url"]))
                 self.adapter = get_crawler_adapter()
                 pipeline.append("crawled")
@@ -652,7 +671,7 @@ class KeywordsExplorerService:
                 return payload
             domain_ids = {str(page.get("page_id")) for page in domain_pages}
             pages = [page for page in pages if str(page.get("page_id")) in domain_ids]
-        if not pages and auto_crawl_enabled():
+        if not pages and allow_crawl and auto_crawl_enabled():
             crawl_info = await crawl_for_keyword(
                 normalized,
                 domain_url=str(parsed["start_url"]) if parsed else None,
@@ -869,6 +888,7 @@ class KeywordsExplorerService:
         language: str = DEFAULT_LANGUAGE,
         limit: int = 50,
         include_extracted: bool = False,
+        allow_crawl: bool = True,
     ) -> dict[str, Any]:
         """Persist and return crawler-derived keywords for a seed phrase."""
         discovery = await self.discover_seed(
@@ -876,6 +896,7 @@ class KeywordsExplorerService:
             market=market,
             language=language,
             limit=limit,
+            allow_crawl=allow_crawl,
         )
         extracted_saved: list[dict[str, Any]] = []
         if include_extracted and discovery.get("status") == "ok":
@@ -994,7 +1015,18 @@ class KeywordsExplorerService:
                 links=links,
                 links_by_target=links_by_target,
             )
-            if persisted.get("difficulty") is None and previous_metrics.get("difficulty") is not None:
+            if str(previous_metrics.get("difficulty_method") or "").startswith("dataforseo") and previous_metrics.get("difficulty") is not None:
+                await self.repo.upsert_metrics(
+                    persisted["id"],
+                    difficulty=previous_metrics.get("difficulty"),
+                    difficulty_method=previous_metrics.get("difficulty_method"),
+                    difficulty_signals=previous_metrics.get("difficulty_signals") or {},
+                    calculated_at=previous_metrics.get("calculated_at"),
+                )
+                persisted["difficulty"] = float(previous_metrics["difficulty"])
+                persisted["difficulty_status"] = "available"
+                persisted["difficulty_method"] = previous_metrics.get("difficulty_method")
+            elif persisted.get("difficulty") is None and previous_metrics.get("difficulty") is not None:
                 await self.repo.upsert_metrics(
                     persisted["id"],
                     difficulty=previous_metrics.get("difficulty"),
@@ -1119,48 +1151,324 @@ class KeywordsExplorerService:
             ),
         }
 
-    async def _enrich_keyword_metrics(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Fill missing volume/CPC from Keyword Planner when Google Ads is configured."""
-        if not rows or not google_ads_configured():
-            return rows
-        missing = [
-            row for row in rows
-            if row.get("id") and stored_metric(row, "search_volume") is None
-        ][:100]
-        if not missing:
-            return rows
+    async def refresh_volume_metrics_dataforseo(
+        self,
+        keyword_ids: list[str] | None = None,
+        *,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Extra path: fill volume/CPC from DataForSEO without using Google Ads endpoints."""
+        await self._ensure_ready()
+        if not dataforseo_configured():
+            return {
+                "status": "unavailable",
+                "provider": "dataforseo",
+                "count": 0,
+                "items": [],
+                "message": (
+                    "DataForSEO credentials are missing. Search volume and CPC stay unavailable "
+                    "and are not invented. "
+                    f"Add {', '.join(dataforseo_missing_fields())} in backend/.env."
+                ),
+                "disclaimer": METRIC_DISCLAIMER,
+            }
+        if keyword_ids:
+            records = []
+            for keyword_id in keyword_ids:
+                record = await self.repo.get_keyword(keyword_id)
+                if record:
+                    records.append(record)
+        else:
+            rows = await self.repo.list_all_keywords(DEFAULT_MARKET, DEFAULT_LANGUAGE)
+            records = [row for row in rows if row.get("search_volume") is None][:limit]
+        if not records:
+            return {
+                "status": "ok",
+                "provider": "dataforseo",
+                "count": 0,
+                "items": [],
+                "message": "No keywords need volume metrics.",
+                "disclaimer": METRIC_DISCLAIMER,
+            }
         try:
-            lookup = await keyword_metrics_lookup([str(row.get("keyword") or "") for row in missing])
-        except GoogleAdsApiError:
-            return rows
+            lookup = await dataforseo_keyword_metrics_lookup([record["keyword"] for record in records])
+        except DataForSeoApiError as exc:
+            raise KeywordsExplorerError(str(exc)) from exc
         if lookup.get("status") != "available":
-            return rows
-        by_normalized = index_keyword_metrics(lookup.get("items") or [])
-        updated: dict[str, dict[str, Any]] = {}
-        for row in missing:
-            item = by_normalized.get(normalize_keyword(str(row.get("keyword") or "")))
+            return {
+                "status": lookup.get("status") or "unavailable",
+                "provider": "dataforseo",
+                "count": 0,
+                "items": [],
+                "message": lookup.get("message") or "DataForSEO lookup failed",
+                "disclaimer": lookup.get("disclaimer") or METRIC_DISCLAIMER,
+            }
+        by_normalized = index_dataforseo_keyword_metrics(lookup.get("items") or [])
+        refreshed: list[dict[str, Any]] = []
+        for record in records:
+            item = by_normalized.get(normalize_keyword(record["keyword"]))
             if not item or (item.get("search_volume") is None and item.get("cpc") is None):
                 continue
             await self.repo.upsert_volume_metrics(
-                row["id"],
+                record["id"],
                 search_volume=item.get("search_volume"),
                 cpc=item.get("cpc"),
                 volume_status="available",
                 cpc_status="available" if item.get("cpc") is not None else "unavailable",
             )
             merged = {
-                **row,
+                **record,
                 "search_volume": item.get("search_volume"),
                 "cpc": item.get("cpc"),
                 "volume_status": "available",
                 "cpc_status": "available" if item.get("cpc") is not None else "unavailable",
             }
             if hasattr(self.repo, "hydrate_keyword"):
-                hydrated = await self.repo.hydrate_keyword(row["id"])
+                hydrated = await self.repo.hydrate_keyword(record["id"])
                 if hydrated:
-                    merged = {**merged, **_public_keyword(hydrated)}
-            updated[str(row["id"])] = merged
+                    merged = hydrated
+            refreshed.append(_public_keyword(merged))
+        return {
+            "status": "ok",
+            "provider": "dataforseo",
+            "count": len(refreshed),
+            "items": refreshed,
+            "message": f"Fetched measured volume/CPC for {len(refreshed)} keywords from DataForSEO.",
+            "disclaimer": (
+                "Search volume and CPC come from DataForSEO Labs Keyword Overview. "
+                "They are not invented here."
+            ),
+        }
+
+    async def _apply_volume_item(self, row: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
+        await self.repo.upsert_volume_metrics(
+            row["id"],
+            search_volume=item.get("search_volume"),
+            cpc=item.get("cpc"),
+            volume_status="available",
+            cpc_status="available" if item.get("cpc") is not None else "unavailable",
+        )
+        merged = {
+            **row,
+            "search_volume": item.get("search_volume"),
+            "cpc": item.get("cpc"),
+            "volume_status": "available",
+            "cpc_status": "available" if item.get("cpc") is not None else "unavailable",
+        }
+        if hasattr(self.repo, "hydrate_keyword"):
+            hydrated = await self.repo.hydrate_keyword(row["id"])
+            if hydrated:
+                merged = {**merged, **_public_keyword(hydrated)}
+        return merged
+
+    async def _apply_difficulty_item(self, row: dict[str, Any], item: dict[str, Any]) -> dict[str, Any]:
+        difficulty = item.get("difficulty")
+        if difficulty is None:
+            return row
+        await self.repo.upsert_metrics(
+            row["id"],
+            difficulty=difficulty,
+            difficulty_method=item.get("difficulty_method") or DATAFORSEO_DIFFICULTY_METHOD,
+            difficulty_signals={"source": item.get("source") or DATAFORSEO_DIFFICULTY_METHOD},
+        )
+        merged = {
+            **row,
+            "difficulty": float(difficulty),
+            "difficulty_status": "available",
+            "difficulty_method": item.get("difficulty_method") or DATAFORSEO_DIFFICULTY_METHOD,
+        }
+        if hasattr(self.repo, "hydrate_keyword"):
+            hydrated = await self.repo.hydrate_keyword(row["id"])
+            if hydrated:
+                merged = {**merged, **_public_keyword(hydrated)}
+                merged["difficulty"] = float(difficulty)
+                merged["difficulty_status"] = "available"
+        return merged
+
+    async def _apply_dataforseo_difficulty(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        market: str | None = None,
+        force: bool = False,
+    ) -> list[dict[str, Any]]:
+        if not rows or not dataforseo_configured():
+            return rows
+        missing = [
+            row
+            for row in rows
+            if row.get("id")
+            and (
+                force
+                or row.get("difficulty") is None
+                or not str(row.get("difficulty_method") or "").startswith("dataforseo")
+            )
+        ][:1000]
+        if not missing:
+            return rows
+        try:
+            lookup = await dataforseo_keyword_difficulty_lookup(
+                [str(row.get("keyword") or "") for row in missing],
+                market=market,
+            )
+        except DataForSeoApiError:
+            return rows
+        if lookup.get("status") != "available":
+            return rows
+        by_normalized = index_dataforseo_keyword_metrics(lookup.get("items") or [])
+        updated: dict[str, dict[str, Any]] = {}
+        for row in missing:
+            item = by_normalized.get(normalize_keyword(str(row.get("keyword") or "")))
+            if not item or item.get("difficulty") is None:
+                continue
+            updated[str(row["id"])] = await self._apply_difficulty_item(row, item)
         return [updated.get(str(row.get("id")), row) for row in rows]
+
+    async def import_dataforseo_keyword_ideas(
+        self,
+        keyword: str,
+        *,
+        market: str = DEFAULT_MARKET,
+        language: str = DEFAULT_LANGUAGE,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Persist DataForSEO keyword ideas with measured volume/CPC. Never invents values."""
+        await self._ensure_ready()
+        normalized = normalize_keyword(keyword)
+        if not normalized:
+            raise KeywordsExplorerError("Invalid seed keyword")
+        if not dataforseo_configured():
+            return {
+                "status": "unavailable",
+                "provider": "dataforseo",
+                "seed": normalized,
+                "items": [],
+                "message": (
+                    "DataForSEO credentials are missing. Keyword ideas, volume, and CPC stay "
+                    "unavailable and are not invented. "
+                    f"Add {', '.join(dataforseo_missing_fields())} in backend/.env."
+                ),
+                "disclaimer": METRIC_DISCLAIMER,
+            }
+        cache_key = f"{normalized}|{market}|{language}"
+        dfs_disclaimer = (
+            "Keyword ideas, search volume, CPC, and Keyword Difficulty come from DataForSEO Labs. "
+            "They are not invented here."
+        )
+        if cache_key in self._dataforseo_imported:
+            return {
+                "status": "ok",
+                "provider": "dataforseo",
+                "seed": normalized,
+                "items": [],
+                "cached": True,
+                "message": "Showing stored DataForSEO keyword ideas with measured volume, CPC, and KD.",
+                "disclaimer": dfs_disclaimer,
+            }
+        try:
+            lookup = await dataforseo_keyword_ideas_lookup(
+                [keyword.strip()],
+                limit=max(limit, 50),
+                market=market,
+            )
+        except DataForSeoApiError as exc:
+            raise KeywordsExplorerError(str(exc)) from exc
+        if lookup.get("status") != "available":
+            return {
+                "status": lookup.get("status") or "unavailable",
+                "provider": "dataforseo",
+                "seed": normalized,
+                "items": [],
+                "message": lookup.get("message") or "DataForSEO returned no keyword ideas.",
+                "disclaimer": lookup.get("disclaimer") or METRIC_DISCLAIMER,
+            }
+        pages, links = await asyncio.gather(self.adapter.load_pages(), self.adapter.list_links())
+        pages_by_id = {str(page.get("page_id")): page for page in pages}
+        links_by_target = index_links_by_target(links)
+        saved: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for item in lookup.get("items") or []:
+            phrase = str(item.get("keyword") or "").strip()
+            key = normalize_keyword(phrase)
+            if not phrase or not key or key in seen:
+                continue
+            if item.get("search_volume") is None and item.get("cpc") is None:
+                continue
+            seen.add(key)
+            persisted = await self._persist_keyword(
+                {
+                    "keyword": phrase,
+                    "normalized_keyword": key,
+                    "source_pages": [],
+                },
+                market=market,
+                language=language,
+                source="dataforseo",
+                pages_by_id=pages_by_id,
+                links=links,
+                links_by_target=links_by_target,
+            )
+            persisted = await self._apply_volume_item(persisted, item)
+            saved.append(
+                {
+                    **persisted,
+                    "source_kind": "dataforseo",
+                    "relevance_score": 80 if key == normalized else 60,
+                }
+            )
+            if len(saved) >= max(limit, 50):
+                break
+        saved = await self._apply_dataforseo_difficulty(saved, market=market, force=True)
+        self._dataforseo_imported.add(cache_key)
+        return {
+            "status": "ok",
+            "provider": "dataforseo",
+            "seed": normalized,
+            "items": saved,
+            "count": len(saved),
+            "message": (
+                f"Fetched {len(saved)} keyword idea(s) with measured volume, CPC, "
+                "and Keyword Difficulty from DataForSEO."
+            ),
+            "disclaimer": lookup.get("disclaimer") or dfs_disclaimer,
+        }
+
+    async def _enrich_keyword_metrics(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Fill missing volume/CPC/KD from Keyword Planner or DataForSEO. Never invents values."""
+        if not rows:
+            return rows
+        missing = [
+            row for row in rows
+            if row.get("id") and stored_metric(row, "search_volume") is None
+        ][:1000]
+        updated_rows = rows
+        if missing:
+            phrases = [str(row.get("keyword") or "") for row in missing]
+            by_normalized: dict[str, dict[str, Any]] = {}
+            if google_ads_configured():
+                try:
+                    lookup = await keyword_metrics_lookup(phrases)
+                except GoogleAdsApiError:
+                    lookup = {}
+                if lookup.get("status") == "available":
+                    by_normalized = index_keyword_metrics(lookup.get("items") or [])
+            if not by_normalized and dataforseo_configured():
+                try:
+                    lookup = await dataforseo_keyword_metrics_lookup(phrases)
+                except DataForSeoApiError:
+                    lookup = {}
+                if lookup.get("status") == "available":
+                    by_normalized = index_dataforseo_keyword_metrics(lookup.get("items") or [])
+            if by_normalized:
+                updated: dict[str, dict[str, Any]] = {}
+                for row in missing:
+                    item = by_normalized.get(normalize_keyword(str(row.get("keyword") or "")))
+                    if not item or (item.get("search_volume") is None and item.get("cpc") is None):
+                        continue
+                    updated[str(row["id"])] = await self._apply_volume_item(row, item)
+                updated_rows = [updated.get(str(row.get("id")), row) for row in rows]
+        market = next((str(row.get("market")) for row in updated_rows if row.get("market")), None)
+        return await self._apply_dataforseo_difficulty(updated_rows, market=market)
 
     async def get_keyword(self, keyword_id: str) -> dict[str, Any] | None:
         await self._ensure_ready()

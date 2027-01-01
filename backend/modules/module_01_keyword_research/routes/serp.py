@@ -1,4 +1,4 @@
-"""Live Google SERP search through SerpAPI. Any client query is accepted."""
+"""Live Google SERP search. SerpAPI first, DataForSEO fallback. Any client query is accepted."""
 from __future__ import annotations
 
 from typing import Any
@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from modules.module_01_keyword_research.shared_services.serpapi import SerpApiError, search_google
+from modules.module_01_keyword_research.shared_services.live_serp import live_google_organic
 
 router = APIRouter(prefix="/api/module-01/serp", tags=["Module 01 SERP"])
 
@@ -24,11 +24,9 @@ class SerpSearchRequest(BaseModel):
 
 async def _search(**kwargs: Any) -> dict[str, Any]:
     try:
-        return await search_google(**kwargs)
+        return await live_google_organic(**kwargs)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except SerpApiError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @router.get("/search")
@@ -51,9 +49,12 @@ async def search_serp_get(
         device=device,
         num=num,
         start=start,
+        market=gl,
     )
 
 
 @router.post("/search")
 async def search_serp_post(payload: SerpSearchRequest) -> dict[str, Any]:
-    return await _search(**payload.model_dump())
+    data = payload.model_dump()
+    data["market"] = data.get("gl")
+    return await _search(**data)

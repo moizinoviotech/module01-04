@@ -486,6 +486,24 @@ class MemoryModuleRepository:
     async def list_gsc_rows(self, property_id: str) -> list[dict[str, Any]]:
         return [deepcopy(item) for item in self.gsc_rows if item["property_id"] == property_id]
 
+    async def replace_gsc_rows(self, property_id: str, source: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        self.gsc_rows = [
+            item
+            for item in self.gsc_rows
+            if not (item.get("property_id") == property_id and item.get("source") == source)
+        ]
+        stored = []
+        for row in rows:
+            stored.append(await self.add_gsc_row(property_id=property_id, source=source, **row))
+        return stored
+
+    async def list_gsc_query_rows(self) -> list[dict[str, Any]]:
+        return [
+            deepcopy(item)
+            for item in self.gsc_rows
+            if item.get("query") and not item.get("page")
+        ]
+
     async def create_analytics_site(self, **fields: Any) -> dict[str, Any]:
         record = {"id": _id(), "created_at": _now(), **fields}
         self.analytics_sites[record["id"]] = record
@@ -1362,6 +1380,27 @@ class PostgresModuleRepository(MemoryModuleRepository):
             self._fetchall,
             "SELECT * FROM kr_gsc_performance WHERE property_id = %s ORDER BY observed_date DESC",
             (property_id,),
+        )
+
+    async def replace_gsc_rows(self, property_id: str, source: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        await self._run(
+            self._execute,
+            "DELETE FROM kr_gsc_performance WHERE property_id = %s AND source = %s",
+            (property_id, source),
+        )
+        stored = []
+        for row in rows:
+            stored.append(await self.add_gsc_row(property_id=property_id, source=source, **row))
+        return stored
+
+    async def list_gsc_query_rows(self) -> list[dict[str, Any]]:
+        return await self._run(
+            self._fetchall,
+            """
+            SELECT * FROM kr_gsc_performance
+            WHERE query IS NOT NULL AND query <> '' AND page IS NULL
+            ORDER BY observed_date DESC
+            """,
         )
 
     async def create_analytics_site(self, **fields: Any) -> dict[str, Any]:

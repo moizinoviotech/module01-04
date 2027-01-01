@@ -595,7 +595,7 @@ def test_map_check_without_key_keeps_ranks_unavailable(client):
     assert payload["checked"] == 0
     assert all(cell["position"] is None for cell in payload["cells"])
     assert all(cell["position_status"] == "unavailable" for cell in payload["cells"])
-    assert "SERP_API_KEY is missing" in payload["message"]
+    assert "not invented" in payload["message"]
 
 
 def test_map_check_stores_serpapi_google_maps_positions(client, monkeypatch):
@@ -607,6 +607,7 @@ def test_map_check_stores_serpapi_google_maps_positions(client, monkeypatch):
         assert zoom == "15.1z"
         return {
             "status": "available",
+            "provider": "serpapi",
             "local_results": [
                 {
                     "position": 1,
@@ -624,7 +625,7 @@ def test_map_check_stores_serpapi_google_maps_positions(client, monkeypatch):
         }
 
     monkeypatch.setattr(
-        "modules.module_01_keyword_research.shared_services.service.search_google_maps",
+        "modules.module_01_keyword_research.shared_services.service.live_google_maps",
         fake_maps,
     )
     headers = auth_header(client)

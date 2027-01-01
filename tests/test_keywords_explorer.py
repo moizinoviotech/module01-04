@@ -372,6 +372,26 @@ async def test_magic_tool_reads_crawler_pages_for_seed():
 
 
 @pytest.mark.asyncio
+async def test_magic_tool_also_rank_and_people_also_talk():
+    from modules.module_01_keyword_research.shared_services.service import (
+        get_keyword_research_service,
+        reset_keyword_research_service,
+    )
+
+    reset_keyword_research_service()
+    await seed_coffee_site()
+    also_rank = await get_keyword_research_service().magic_tool(query="coffee beans", mode="also_rank")
+    assert also_rank["crawler_data_available"] is True
+    assert also_rank["items"]
+    assert all(item.get("normalized_keyword") != "coffee beans" for item in also_rank["items"])
+    assert all(item.get("search_volume") is None and item.get("cpc") is None for item in also_rank["items"])
+    paa = await get_keyword_research_service().magic_tool(query="coffee beans", mode="people_also_talk")
+    assert paa["items"] == []
+    assert "People also talk about" in (paa.get("message") or "")
+    assert all(item.get("search_volume") is None for item in paa["items"])
+
+
+@pytest.mark.asyncio
 async def test_domain_discovery_uses_existing_crawler_data():
     await seed_coffee_site()
     result = await get_keywords_explorer_service().discover_domain("coffee.example")

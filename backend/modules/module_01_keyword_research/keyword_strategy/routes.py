@@ -12,6 +12,7 @@ from modules.module_01_keyword_research.keyword_strategy.schemas import (
     MoveClusterItemRequest,
     MoveListItemRequest,
     StrategyClusterRequest,
+    StrategyFromListRequest,
     StrategyItemRequest,
     StrategyRequest,
 )
@@ -84,8 +85,13 @@ async def create_list(payload: ListRequest, user: dict[str, Any] = Depends(requi
 
 @router.get("/lists")
 async def list_lists(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
-    rows = await get_module_repository().list_lists(str(user["id"]))
-    return {"items": rows, "count": len(rows)}
+    repo = get_module_repository()
+    rows = await repo.list_lists(str(user["id"]))
+    items = []
+    for row in rows:
+        list_items = await repo.list_list_items(str(row["id"]))
+        items.append({**row, "item_count": len(list_items)})
+    return {"items": items, "count": len(items)}
 
 
 @router.patch("/lists/{list_id}")
@@ -190,6 +196,21 @@ async def export_list(list_id: str, user: dict[str, Any] = Depends(require_user)
 async def create_strategy(payload: StrategyRequest, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     try:
         return await get_keyword_research_service().create_strategy(str(user["id"]), payload.name)
+    except (Module01Error, ModuleRepositoryError) as exc:
+        raise http_error(exc) from exc
+
+
+@router.post("/strategies/from-list")
+async def create_strategy_from_list(
+    payload: StrategyFromListRequest,
+    user: dict[str, Any] = Depends(require_user),
+) -> dict[str, Any]:
+    try:
+        return await get_keyword_research_service().strategy_from_list(
+            str(user["id"]),
+            payload.list_id,
+            payload.name,
+        )
     except (Module01Error, ModuleRepositoryError) as exc:
         raise http_error(exc) from exc
 

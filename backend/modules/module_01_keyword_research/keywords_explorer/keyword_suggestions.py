@@ -96,6 +96,11 @@ def generate_suggestions(
         page_tokens[str(page.get("page_id"))] = token_set
         vocabulary.update(token_set)
     seed_tokens = set(expand_seed_tokens(normalized_seed, vocabulary) or tokenize(normalized_seed))
+    seed_variant_tokens = set(seed_tokens)
+    for token in seed_tokens:
+        seed_variant_tokens.update(token_variants(token))
+    needed = distinctive_seed_tokens(normalized_seed, vocabulary)
+    min_overlap = 1 if len(needed) <= 1 else min(2, len(needed))
     seed_pages = set()
     for page in pages:
         if not seed_tokens:
@@ -118,13 +123,17 @@ def generate_suggestions(
         seen.add(candidate)
         candidate_pages = set(item.get("page_ids") or cooccurrence.get(candidate) or [])
         candidate_tokens = set(tokenize(candidate))
+        if not (
+            seed_variant_tokens & candidate_tokens
+            or normalized_seed in candidate
+            or _is_seed_variant(normalized_seed, candidate)
+        ):
+            continue
         distinctive_overlap = distinctive_token_overlap(
             normalized_seed,
             candidate_tokens,
             seed_vocabulary=vocabulary,
         )
-        needed = distinctive_seed_tokens(normalized_seed, vocabulary)
-        min_overlap = 1 if len(needed) <= 1 else min(2, len(needed))
         related_to_seed = (
             seed_keyword_matches(normalized_seed, candidate, vocabulary)
             or phrase_matches(normalized_seed, candidate)

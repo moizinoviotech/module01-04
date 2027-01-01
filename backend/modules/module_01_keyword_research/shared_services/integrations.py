@@ -1,9 +1,12 @@
 """External data-source adapters. Missing credentials stay disconnected."""
 from __future__ import annotations
 
-import os
 from typing import Any
 
+from modules.module_01_keyword_research.shared_services.dataforseo_keywords import (
+    dataforseo_configured,
+    dataforseo_missing_fields,
+)
 from modules.module_01_keyword_research.shared_services.gemini import ai_source_configured
 from modules.module_01_keyword_research.shared_services.google_ads import (
     google_ads_configured,
@@ -13,18 +16,18 @@ from modules.module_01_keyword_research.shared_services.google_analytics import 
     ga_configured,
     ga_missing_fields,
 )
+from modules.module_01_keyword_research.shared_services.google_search_console import (
+    gsc_configured,
+    gsc_missing_fields,
+)
 from modules.module_01_keyword_research.shared_services.serpapi import maps_configured, serpapi_configured
-
-
-def _configured(*names: str) -> bool:
-    return all(bool(os.getenv(name, "").strip()) for name in names)
 
 
 def integration_status() -> dict[str, Any]:
     """Report whether each external provider is actually configured."""
     providers = {
         "google_search_console": {
-            "connected": _configured("GSC_CLIENT_ID", "GSC_CLIENT_SECRET", "GSC_REFRESH_TOKEN"),
+            "connected": gsc_configured(),
             "required_env": ["GSC_CLIENT_ID", "GSC_CLIENT_SECRET", "GSC_REFRESH_TOKEN"],
         },
         "google_analytics": {
@@ -32,8 +35,8 @@ def integration_status() -> dict[str, Any]:
             "required_env": ["GA_CLIENT_ID", "GA_CLIENT_SECRET", "GA_REFRESH_TOKEN", "GA_PROPERTY_ID"],
         },
         "serp_rankings": {
-            "connected": serpapi_configured(),
-            "required_env": ["SERP_API_KEY"],
+            "connected": serpapi_configured() or dataforseo_configured(),
+            "required_env": ["SERP_API_KEY", "DATAFORSEO_API_KEY"],
         },
         "google_keyword_planner": {
             "connected": google_ads_configured(),
@@ -45,9 +48,13 @@ def integration_status() -> dict[str, Any]:
                 "GOOGLE_ADS_CUSTOMER_ID",
             ],
         },
+        "dataforseo_keyword_volume": {
+            "connected": dataforseo_configured(),
+            "required_env": ["DATAFORSEO_LOGIN", "DATAFORSEO_PASSWORD"],
+        },
         "google_maps_rankings": {
-            "connected": maps_configured(),
-            "required_env": ["SERP_API_KEY"],
+            "connected": maps_configured() or dataforseo_configured(),
+            "required_env": ["SERP_API_KEY", "DATAFORSEO_API_KEY"],
         },
         "ai_search_monitoring": {
             "connected": ai_source_configured() or serpapi_configured(),
@@ -57,14 +64,36 @@ def integration_status() -> dict[str, Any]:
     for name, payload in providers.items():
         if name == "serp_rankings" and payload["connected"]:
             payload["status"] = "connected"
-            payload["detail"] = "SerpAPI is configured. Live Google results can be fetched for any query."
+            if serpapi_configured() and dataforseo_configured():
+                payload["detail"] = (
+                    "SerpAPI and DataForSEO are configured. Rank Tracker, cannibalization, "
+                    "and Explorer SERP prefer SerpAPI, then DataForSEO Google organic."
+                )
+            elif dataforseo_configured():
+                payload["detail"] = (
+                    "DataForSEO is configured. Live Google organic rankings can be fetched "
+                    "for Rank Tracker, cannibalization, and Explorer SERP."
+                )
+            else:
+                payload["detail"] = "SerpAPI is configured. Live Google results can be fetched for any query."
             continue
         if name == "google_maps_rankings" and payload["connected"]:
             payload["status"] = "connected"
-            payload["detail"] = (
-                "SerpAPI is configured. Live Google Maps rankings can be fetched "
-                "for each Map Rank Tracker grid cell."
-            )
+            if maps_configured() and dataforseo_configured():
+                payload["detail"] = (
+                    "SerpAPI and DataForSEO are configured. Map Rank Tracker prefers SerpAPI Google Maps, "
+                    "then DataForSEO Google Maps."
+                )
+            elif dataforseo_configured():
+                payload["detail"] = (
+                    "DataForSEO is configured. Live Google Maps rankings can be fetched "
+                    "for each Map Rank Tracker grid cell."
+                )
+            else:
+                payload["detail"] = (
+                    "SerpAPI is configured. Live Google Maps rankings can be fetched "
+                    "for each Map Rank Tracker grid cell."
+                )
             continue
         if name == "ai_search_monitoring" and payload["connected"]:
             payload["status"] = "connected"
@@ -83,6 +112,23 @@ def integration_status() -> dict[str, Any]:
                     "Gemini is configured. Live AI answer checks fetch real answers; "
                     "mentions are measured from the returned text, never invented."
                 )
+            continue
+        if name == "google_search_console" and payload["connected"]:
+            payload["status"] = "connected"
+            payload["detail"] = (
+                "Search Console is configured. Live query, page, device, and country rows can be fetched."
+            )
+            continue
+        if name == "google_search_console":
+            missing = gsc_missing_fields()
+            payload["status"] = "disconnected"
+            payload["connected"] = False
+            payload["missing"] = missing
+            payload["detail"] = (
+                "Search Console is disconnected. Missing: "
+                + (", ".join(missing) if missing else "GSC credentials")
+                + ". Live GSC rows are not invented."
+            )
             continue
         if name == "google_analytics" and payload["connected"]:
             payload["status"] = "connected"
@@ -119,6 +165,27 @@ def integration_status() -> dict[str, Any]:
                 + ". A single API key is not enough for search volume or CPC."
             )
             continue
+        if name == "dataforseo_keyword_volume" and payload["connected"]:
+            payload["status"] = "connected"
+            payload["detail"] = (
+                "DataForSEO is configured. Keyword Explorer uses Labs Keyword Ideas and "
+                "Keyword Overview for ideas, volume, and CPC (~$0.01/request), plus Labs "
+                "Keyword Difficulty. Rank Tracker, cannibalization, and Map Rank Tracker "
+                "use DataForSEO SERP/Maps when SerpAPI is not connected. Google Ads Keywords "
+                "Data stays unused unless DATAFORSEO_USE_GOOGLE_ADS_KEYWORDS is set."
+            )
+            continue
+        if name == "dataforseo_keyword_volume":
+            missing = dataforseo_missing_fields()
+            payload["status"] = "disconnected"
+            payload["connected"] = False
+            payload["missing"] = missing
+            payload["detail"] = (
+                "DataForSEO is disconnected. Missing: "
+                + (", ".join(missing) if missing else "DataForSEO credentials")
+                + ". Volume and CPC stay unavailable until login and password or API key are added."
+            )
+            continue
         if payload["connected"]:
             payload["status"] = "configured_but_live_fetch_disabled"
             payload["detail"] = (
@@ -134,25 +201,26 @@ def integration_status() -> dict[str, Any]:
         "disclaimer": (
             "Internal estimates remain available. Volume, CPC, GSC, GA, "
             "and AI mentions stay unavailable until an authorized source is connected. "
-            "Google SERP rows and Maps ranks come from SerpAPI when SERP_API_KEY is set."
+            "Google SERP rows and Maps ranks come from SerpAPI when SERP_API_KEY is set, "
+            "otherwise from DataForSEO when DATAFORSEO_API_KEY is set."
         ),
     }
 
 
 def ranking_source_available() -> bool:
-    return serpapi_configured()
+    return serpapi_configured() or dataforseo_configured()
 
 
 def volume_source_available() -> bool:
-    return google_ads_configured()
+    return google_ads_configured() or dataforseo_configured()
 
 
 def maps_source_available() -> bool:
-    return maps_configured()
+    return maps_configured() or dataforseo_configured()
 
 
 def gsc_source_available() -> bool:
-    return False
+    return gsc_configured()
 
 
 def ga_source_available() -> bool:

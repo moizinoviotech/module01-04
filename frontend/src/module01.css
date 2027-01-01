@@ -26,9 +26,6 @@
   line-height: 1.2;
   color: #1f2d3d;
 }
-  z-index: 2;
-  max-width: 1560px;
-}
 .kr-card {
   background: #fff;
   border: 1px solid #e5e9f0;
@@ -235,6 +232,14 @@
   color: #94a3b8;
   font-size: 16px;
 }
+.kr-metric small {
+  display: block;
+  margin-top: 8px;
+  color: #64748b;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.45;
+}
 .kr-banner {
   background: #eff6ff;
   border: 1px solid #bfdbfe;
@@ -319,7 +324,8 @@
 }
 .kr-main {
   position: relative;
-  z-index: 2;
+  z-index: 1;
+  background: var(--bg, #f3f4f7);
 }
 .kr-lead {
   color: #475569;
@@ -371,19 +377,53 @@
   font-size: 12px;
   line-height: 1.4;
 }
-.kr-field input {
+.kr-field input,
+.kr-field select {
   height: 40px;
   padding: 0 12px;
   border: 1px solid #d5dbe6;
   border-radius: 7px;
   font-size: 14px;
+  background: #fff;
+}
+.kr-field select {
+  width: 100%;
 }
 .kr-simple .btn.pri {
   height: 40px;
+}
+.kr-rank-form .btn.pri,
+.kr-simple.two .btn.pri {
   margin-bottom: 22px;
 }
 .kr-simple.two {
   grid-template-columns: minmax(240px, 1fr) auto;
+}
+.kr-overview {
+  border: 1px solid #e5e9f0;
+  border-radius: 10px;
+  padding: 16px 18px;
+  margin: 8px 0 18px;
+  background: #fbfcfe;
+}
+.kr-overview-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+.kr-overview-head h3 {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: 22px;
+}
+.kr-serp-list {
+  margin: 8px 0 0;
+  padding-left: 20px;
+}
+.kr-serp-list li {
+  margin: 8px 0;
 }
 .kr-saved span {
   display: block;
@@ -409,11 +449,48 @@
 .kr-cluster .btn {
   margin-left: 8px;
 }
+.kr-network {
+  width: 100%;
+  max-width: 640px;
+  height: auto;
+  background: #f8fafc;
+  border: 1px solid #e5e9f0;
+  border-radius: 8px;
+  margin: 8px 0 16px;
+}
+.kr-network text {
+  font-size: 10px;
+  font-weight: 600;
+  fill: #334155;
+}
+.kr-network-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  font-size: 12.5px;
+  color: #475569;
+  margin: 8px 0;
+}
+.kr-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+.kr-dot.tracked { background: #1d4ed8; }
+.kr-dot.referring { background: #067647; }
+.kr-dot.outbound { background: #b54708; }
+.kr-dot.page { background: #475569; }
 @media (max-width: 900px) {
   .kr-simple,
   .kr-simple.two,
   .kr-rank-form { grid-template-columns: 1fr; }
-  .kr-simple .btn.pri { margin-bottom: 0; }
+  .kr-simple .btn.pri,
+  .kr-rank-form .btn.pri,
+  .kr-simple.two .btn.pri { margin-bottom: 0; }
 }
 
 @media (max-width: 900px) {

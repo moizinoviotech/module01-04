@@ -32,6 +32,9 @@ class GscInsightsService:
     async def reports(self, property_id: str, user_id: str, **kwargs: Any) -> dict[str, Any]:
         return await self._svc.gsc_reports(property_id, user_id, **kwargs)
 
+    async def refresh(self, property_id: str, user_id: str, start: str | None = None, end: str | None = None) -> dict[str, Any]:
+        return await self._svc.refresh_gsc_metrics(property_id, user_id, start=start, end=end)
+
 
 def get_gsc_insights_service() -> GscInsightsService:
     return GscInsightsService()

@@ -91,6 +91,8 @@ async def test_search_any_query_uses_serpapi(monkeypatch):
 
 
 def test_normalize_and_domain_match():
+    from modules.module_01_keyword_research.shared_services.serpapi import find_all_domain_rankings
+
     normalized = normalize_serp_payload(
         COFFEE_PAYLOAD,
         {"q": "Coffee", "location": "Austin, Texas, United States", "hl": "en", "gl": "us", "google_domain": "google.com"},
@@ -98,6 +100,9 @@ def test_normalize_and_domain_match():
     match = find_domain_ranking(normalized["organic_results"], "www.coffee.example")
     assert match["position"] == 1
     assert find_domain_ranking(normalized["organic_results"], "mastercard.com") is None
+    hits = find_all_domain_rankings(normalized["organic_results"], "coffee.example")
+    assert len(hits) == 1
+    assert hits[0]["url"] == "https://coffee.example/beans"
 
 
 def test_serp_search_endpoint_accepts_any_query(client, monkeypatch):
@@ -280,3 +285,47 @@ async def test_google_maps_search_uses_serpapi_engine(monkeypatch):
     assert find_maps_ranking(payload["local_results"], domain="coffee.example") is None
     named = find_maps_ranking(normalize_maps_local_results(MAPS_PAYLOAD), business_name="Joe's Pizza Broadway")
     assert named["position"] == 1
+
+
+@pytest.mark.asyncio
+async def test_fetch_serpapi_retries_transient_errors(monkeypatch):
+    from modules.module_01_keyword_research.shared_services.serpapi import fetch_serpapi
+
+    attempts = {"n": 0}
+
+    class FakeResponse:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, *args, **kwargs):
+            del args, kwargs
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                return FakeResponse(502, {"error": "bad gateway"})
+            return FakeResponse(200, {"organic_results": []})
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.serpapi.httpx.AsyncClient",
+        lambda **kwargs: FakeClient(),
+    )
+    monkeypatch.setattr(
+        "modules.module_01_keyword_research.shared_services.serpapi.asyncio.sleep",
+        no_sleep,
+    )
+    payload = await fetch_serpapi({"engine": "google", "q": "coffee", "api_key": "test-key"})
+    assert attempts["n"] == 3
+    assert payload["organic_results"] == []

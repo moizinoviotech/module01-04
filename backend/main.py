@@ -90,11 +90,14 @@ def register_routers() -> None:
     from features.global_crawler.routes import router as global_crawler_router
     from features.site_audit.routes import audit_router, router as site_audit_router
     from modules.module_01_keyword_research.routes import get_module_01_routers
+    from modules.module_02_backlinks.routes import get_module_02_routers
 
     app.include_router(global_crawler_router)
     app.include_router(audit_router)
     app.include_router(site_audit_router)
     for module_router in get_module_01_routers():
+        app.include_router(module_router)
+    for module_router in get_module_02_routers():
         app.include_router(module_router)
 
     if settings.DEBUG and settings.ENABLE_DEV_FIXTURES:

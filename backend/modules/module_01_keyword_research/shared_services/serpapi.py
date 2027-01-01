@@ -1,6 +1,7 @@
 """Authorized Google SERP lookup through SerpAPI. Never invents organic rows."""
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 from typing import Any
@@ -347,29 +348,52 @@ def normalize_serp_payload(payload: dict[str, Any], query: dict[str, Any]) -> di
 
 
 def find_domain_ranking(organic_results: list[dict[str, Any]], domain: str) -> dict[str, Any] | None:
+    hits = find_all_domain_rankings(organic_results, domain)
+    return hits[0] if hits else None
+
+
+def find_all_domain_rankings(organic_results: list[dict[str, Any]], domain: str) -> list[dict[str, Any]]:
     target = normalize_domain(domain) or domain
+    hits: list[dict[str, Any]] = []
     for row in organic_results:
         host = row.get("domain") or url_hostname(row.get("url"))
         if domain_matches(host, target, include_subdomains=True):
-            return row
-    return None
+            hits.append(row)
+    return hits
 
 
 async def fetch_serpapi(params: dict[str, Any]) -> dict[str, Any]:
-    async with httpx.AsyncClient(timeout=45.0) as client:
-        response = await client.get(SERPAPI_ENDPOINT, params=params)
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        raise SerpApiError(f"SerpAPI returned a non-JSON response ({response.status_code})") from exc
-    if response.status_code >= 400:
-        detail = payload.get("error") if isinstance(payload, dict) else None
-        raise SerpApiError(detail or f"SerpAPI request failed ({response.status_code})")
-    if not isinstance(payload, dict):
-        raise SerpApiError("SerpAPI returned an unexpected payload")
-    if payload.get("error"):
-        raise SerpApiError(str(payload["error"]))
-    return payload
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            async with httpx.AsyncClient(timeout=45.0) as client:
+                response = await client.get(SERPAPI_ENDPOINT, params=params)
+        except httpx.TransportError as exc:
+            last_error = exc
+            if attempt < 2:
+                await asyncio.sleep(0.8 * (attempt + 1))
+                continue
+            raise SerpApiError(f"SerpAPI request failed ({exc})") from exc
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            last_error = exc
+            if response.status_code in {429, 502, 503} and attempt < 2:
+                await asyncio.sleep(0.8 * (attempt + 1))
+                continue
+            raise SerpApiError(f"SerpAPI returned a non-JSON response ({response.status_code})") from exc
+        if response.status_code in {429, 502, 503} and attempt < 2:
+            await asyncio.sleep(0.8 * (attempt + 1))
+            continue
+        if response.status_code >= 400:
+            detail = payload.get("error") if isinstance(payload, dict) else None
+            raise SerpApiError(detail or f"SerpAPI request failed ({response.status_code})")
+        if not isinstance(payload, dict):
+            raise SerpApiError("SerpAPI returned an unexpected payload")
+        if payload.get("error"):
+            raise SerpApiError(str(payload["error"]))
+        return payload
+    raise SerpApiError(str(last_error) if last_error else "SerpAPI request failed")
 
 
 async def search_google(
