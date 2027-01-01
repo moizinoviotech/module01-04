@@ -1,11 +1,13 @@
 export const topNav = [
   { label: 'Keyword Research', module: 'm1', active: true },
   { label: 'Backlinks', module: 'm2' },
+  { label: 'Technical Audit', module: 'm3' },
 ]
 
 export const rail = [
   { label: 'Keyword Research', icon: 'gsc', link: true, active: true },
   { label: 'Backlinks', icon: 'trend', link: true },
+  { label: 'Technical Audit', icon: 'audit', link: true },
 ]
 
 export const moduleSidebars = {
@@ -67,6 +69,42 @@ export const moduleSidebars = {
       caret: true,
       items: [
         { label: 'Backlink & Link Building Reports', view: 'link-reports' },
+      ],
+    },
+  ],
+  m3: [
+    {
+      title: 'Crawling & sources',
+      caret: true,
+      items: [
+        { label: 'Public Crawler & Data Source', view: 'crawler-source' },
+        { label: 'Crawlers & Data Sources', view: 'crawlers-sources' },
+      ],
+    },
+    {
+      title: 'Site audit',
+      caret: true,
+      items: [
+        { label: 'Site Audit', view: 'site-audit' },
+        { label: 'Technical SEO Site Audit', view: 'technical-audit' },
+        { label: 'SEO Toolbar & Free Checkers', view: 'seo-toolbar' },
+      ],
+    },
+    {
+      title: 'Monitoring & indexing',
+      caret: true,
+      items: [
+        { label: 'Bot Analytics & Spoofed Bots', view: 'bot-analytics' },
+        { label: 'Sensor & SEOquake', view: 'sensor-seoquake' },
+        { label: 'IndexNow', view: 'indexnow' },
+      ],
+    },
+    {
+      title: 'Actions & scans',
+      caret: true,
+      items: [
+        { label: 'SEO Patches', view: 'seo-patches' },
+        { label: 'Public AI Page Scan', view: 'ai-page-scan' },
       ],
     },
   ],

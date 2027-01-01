@@ -38,6 +38,24 @@ const MODULES = {
       ['link-reports', 'Backlink & Link Building Reports'],
     ],
   },
+  m3: {
+    name: 'Technical Audit',
+    eyebrow: 'Module 03',
+    description: 'Audit crawlability, technical health, bot activity, and indexing actions.',
+    defaultView: 'site-audit',
+    views: [
+      ['crawler-source', 'Public Crawler & Data Source'],
+      ['crawlers-sources', 'Crawlers & Data Sources'],
+      ['site-audit', 'Site Audit'],
+      ['technical-audit', 'Technical SEO Site Audit'],
+      ['seo-toolbar', 'SEO Toolbar & Free Checkers'],
+      ['bot-analytics', 'Bot Analytics & Spoofed Bots'],
+      ['sensor-seoquake', 'Sensor & SEOquake'],
+      ['indexnow', 'IndexNow'],
+      ['seo-patches', 'SEO Patches'],
+      ['ai-page-scan', 'Public AI Page Scan'],
+    ],
+  },
 }
 
 function sessionId() {
@@ -114,7 +132,7 @@ function ModulePlaceholder({ title, items }) {
   return (
     <section className="kr-card">
       <h2>{title}</h2>
-      <p className="kr-muted">Module 02 (Backlinks) is added. This section will be connected next.</p>
+      <p className="kr-muted">This module page is added. It will be connected next.</p>
       <ul className="kr-list">
         {items.map((item) => <li key={item}>{item}</li>)}
       </ul>
@@ -4681,6 +4699,206 @@ function LinkReports() {
   )
 }
 
+function CrawlerSource() {
+  return (
+    <section className="kr-card">
+      <h2>Public Crawler &amp; Data Source</h2>
+      <p className="kr-muted">See crawl scope, freshness, source coverage, and timestamps for licensed/public crawl data. Own-site crawl is separate from a global index.</p>
+      <div className="kr-metrics">
+        <Metric label="Crawler" value="AhrefsBot-compatible" />
+        <Metric label="Scope" value="Public URLs" />
+        <Metric label="Refresh" value="Scheduled revisits" />
+        <Metric label="Last fetch" value="unavailable" />
+      </div>
+      <div className="kr-banner">Show separate crawl scope, refresh schedule, and timestamps for licensed links and verified-site audits.</div>
+      <table className="kr-table"><thead><tr><th>Source</th><th>Coverage</th><th>Revisit</th><th>Status</th></tr></thead>
+        <tbody>
+          <tr><td>Public crawler</td><td>Discovered URLs / backlinks</td><td>Priority-based</td><td><StatusPill value="unavailable" /></td></tr>
+          <tr><td>Own-site audit crawl</td><td>Verified site only</td><td>On demand / scheduled</td><td><StatusPill value="unavailable" /></td></tr>
+        </tbody>
+      </table>
+    </section>
+  )
+}
+
+function CrawlersSources() {
+  return (
+    <section className="kr-card">
+      <h2>Crawlers &amp; Data Sources</h2>
+      <p className="kr-muted">Track each crawler purpose, revisit interval, last fetch, and exclusion rules.</p>
+      <div className="kr-table-wrap"><table className="kr-table"><thead><tr><th>Crawler</th><th>Purpose</th><th>Revisit interval</th><th>Last fetch</th><th>Robots/exclusions</th></tr></thead>
+        <tbody>
+          <tr><td>Public crawler</td><td>URL discovery / backlink graph</td><td>Policy-based</td><td>unavailable</td><td>Honor robots &amp; exclusions</td></tr>
+          <tr><td>Project crawler</td><td>Site audit / optimization</td><td>Project schedule</td><td>unavailable</td><td>Honor robots &amp; exclusions</td></tr>
+          <tr><td>Specialist crawler</td><td>JS/render/log/AI checks</td><td>On demand</td><td>unavailable</td><td>Honor robots &amp; exclusions</td></tr>
+        </tbody>
+      </table></div>
+      <p className="kr-banner">Vendor-specific bot names need not be copied. Show purpose, revisit interval, and last fetch.</p>
+    </section>
+  )
+}
+
+function SiteAuditView() {
+  return (
+    <section className="kr-card">
+      <h2>Site Audit</h2>
+      <p className="kr-muted">Crawl a site for broken links, duplicates, orphan pages, hreflang/schema issues, depth/speed, and health score.</p>
+      <div className="kr-row">
+        <input placeholder="Domain to audit (e.g. example.com)" />
+        <button className="btn pri" type="button">Run audit</button>
+        <button className="btn" type="button">Rescan</button>
+      </div>
+      <div className="kr-metrics">
+        <Metric label="Health score" value="unavailable" />
+        <Metric label="Crawlability issues" value="unavailable" />
+        <Metric label="Broken links" value="unavailable" />
+        <Metric label="Orphan pages" value="unavailable" />
+      </div>
+      <h3>Issues</h3>
+      <div className="kr-table-wrap"><table className="kr-table"><thead><tr><th>Severity</th><th>Issue</th><th>Affected URLs</th><th>Status</th></tr></thead>
+        <tbody><tr><td colSpan="4" className="kr-muted">No audit run yet. Run an audit to see findings and rescan history.</td></tr></tbody>
+      </table></div>
+    </section>
+  )
+}
+
+function TechnicalSeoAudit() {
+  return (
+    <section className="kr-card">
+      <h2>Technical SEO Site Audit</h2>
+      <p className="kr-muted">Check crawlability, robots/sitemaps, HTTPS, duplicates, CWV, international SEO, schema, JS impact, and AI search health.</p>
+      <div className="kr-metrics">
+        <Metric label="Site health" value="unavailable" />
+        <Metric label="HTTPS" value="unavailable" />
+        <Metric label="CWV" value="unavailable" />
+        <Metric label="JS rendering" value="unavailable" />
+      </div>
+      <div className="kr-banner">Identify a rendering issue, show affected URLs, and clear the issue only after a successful recrawl.</div>
+      <div className="kr-table-wrap"><table className="kr-table"><thead><tr><th>Category</th><th>Check</th><th>Result</th><th>Notes</th></tr></thead>
+        <tbody>
+          <tr><td>Crawlability</td><td>Robots / Sitemaps</td><td><StatusPill value="unavailable" /></td><td>Awaiting crawl</td></tr>
+          <tr><td>Security</td><td>HTTPS</td><td><StatusPill value="unavailable" /></td><td>Awaiting crawl</td></tr>
+          <tr><td>Performance</td><td>Core Web Vitals</td><td><StatusPill value="unavailable" /></td><td>Awaiting crawl</td></tr>
+          <tr><td>AI search</td><td>llms.txt / AI health</td><td><StatusPill value="unavailable" /></td><td>Awaiting crawl</td></tr>
+        </tbody>
+      </table></div>
+    </section>
+  )
+}
+
+function SeoToolbar() {
+  return (
+    <section className="kr-card">
+      <h2>SEO Toolbar &amp; Free Checkers</h2>
+      <p className="kr-muted">Quick checks for on-page SEO, keywords, SERP, backlinks, broken links, and authority.</p>
+      <div className="kr-row">
+        <input placeholder="Enter URL to inspect" />
+        <button className="btn pri" type="button">Run quick check</button>
+      </div>
+      <div className="kr-metrics">
+        <Metric label="Authority" value="unavailable" />
+        <Metric label="Backlinks" value="unavailable" />
+        <Metric label="Broken links" value="unavailable" />
+        <Metric label="Keyword signals" value="unavailable" />
+      </div>
+      <p className="kr-banner">Compare a toolbar result with the same URL in the audit. Flag differences in crawl time.</p>
+    </section>
+  )
+}
+
+function BotAnalytics() {
+  return (
+    <section className="kr-card">
+      <h2>Bot Analytics &amp; Spoofed Bots</h2>
+      <p className="kr-muted">Connected server/request data shows which bots visit, how often, and URL activity. Bot identity checks identify fake bot names.</p>
+      <div className="kr-metrics">
+        <Metric label="Known crawlers" value="unavailable" />
+        <Metric label="Unverified requests" value="unavailable" />
+        <Metric label="Spoofed suspects" value="unavailable" />
+      </div>
+      <div className="kr-table-wrap"><table className="kr-table"><thead><tr><th>Bot / request</th><th>Group</th><th>Visits</th><th>Last seen</th><th>Identity check</th></tr></thead>
+        <tbody>
+          <tr><td>Known search crawler</td><td>Verified</td><td>unavailable</td><td>unavailable</td><td><StatusPill value="ok" /></td></tr>
+          <tr><td>Unverified bot-name request</td><td>Unverified</td><td>unavailable</td><td>unavailable</td><td><StatusPill value="unavailable" /></td></tr>
+        </tbody>
+      </table></div>
+      <p className="kr-banner">Never trust a name alone. Show a known crawler and an unverified request in different groups.</p>
+    </section>
+  )
+}
+
+function SensorSeoquake() {
+  return (
+    <section className="kr-card">
+      <h2>Sensor &amp; SEOquake</h2>
+      <p className="kr-muted">Sensor tracks search-result volatility by category/device. SEOquake is a page-level inspection utility. Neither proves why a ranking changed.</p>
+      <div className="kr-metrics">
+        <Metric label="Volatility" value="unavailable" />
+        <Metric label="Category" value="unavailable" />
+        <Metric label="Device" value="unavailable" />
+      </div>
+      <div className="kr-banner">Show a category-level volatility change and a separate page audit without inferring causality.</div>
+      <h3>Page inspection (SEOquake-style)</h3>
+      <div className="kr-row"><input placeholder="URL to inspect" /><button className="btn" type="button">Inspect page</button></div>
+    </section>
+  )
+}
+
+function IndexNowView() {
+  const [url, setUrl] = useState('')
+  return (
+    <section className="kr-card">
+      <h2>IndexNow</h2>
+      <p className="kr-muted">Notify participating search engines when a URL is added, updated, or removed. It does not guarantee indexing.</p>
+      <div className="kr-row">
+        <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://example.com/page" />
+        <button className="btn pri" type="button">Submit URL</button>
+      </div>
+      <div className="kr-table-wrap"><table className="kr-table"><thead><tr><th>URL</th><th>Action</th><th>Submission response</th><th>Observed indexing status</th></tr></thead>
+        <tbody><tr><td colSpan="4" className="kr-muted">No submissions yet. Record submission response separately from later observed indexing status.</td></tr></tbody>
+      </table></div>
+    </section>
+  )
+}
+
+function SeoPatches() {
+  return (
+    <section className="kr-card">
+      <h2>SEO Patches</h2>
+      <p className="kr-muted">Review suggested fixes (e.g. metadata changes), preview diff, get approval, and apply/rollback through a supported workflow.</p>
+      <div className="kr-table-wrap"><table className="kr-table"><thead><tr><th>Page</th><th>Suggested fix</th><th>Diff</th><th>Approval</th><th>Status</th></tr></thead>
+        <tbody><tr><td colSpan="5" className="kr-muted">No patches queued. Preview a metadata diff, obtain approval, and restore the prior version on rollback.</td></tr></tbody>
+      </table></div>
+      <div className="kr-row">
+        <button className="btn" type="button" disabled>Preview diff</button>
+        <button className="btn pri" type="button" disabled>Approve &amp; apply</button>
+        <button className="btn" type="button" disabled>Rollback</button>
+      </div>
+    </section>
+  )
+}
+
+function AiPageScan() {
+  const [url, setUrl] = useState('')
+  return (
+    <section className="kr-card">
+      <h2>Public AI Page Scan</h2>
+      <p className="kr-muted">Scan a visible web page for UX, code, speed, or content feedback. No private tracking data required.</p>
+      <div className="kr-row">
+        <input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://example.com/page" />
+        <button className="btn pri" type="button">Scan page</button>
+      </div>
+      <div className="kr-metrics">
+        <Metric label="UX" value="unavailable" />
+        <Metric label="Code" value="unavailable" />
+        <Metric label="Speed" value="unavailable" />
+        <Metric label="Content" value="unavailable" />
+      </div>
+      <p className="kr-banner">For an unconnected URL, show visible-page findings only. Never display private visitor data.</p>
+    </section>
+  )
+}
+
 const VIEW_COMPONENTS = {
   explorer: Explorer,
   rank: RankTracker,
@@ -4697,4 +4915,14 @@ const VIEW_COMPONENTS = {
   authority: AuthorityNetwork,
   'risk-outreach': RiskOutreach,
   'link-reports': LinkReports,
+  'crawler-source': CrawlerSource,
+  'crawlers-sources': CrawlersSources,
+  'site-audit': SiteAuditView,
+  'technical-audit': TechnicalSeoAudit,
+  'seo-toolbar': SeoToolbar,
+  'bot-analytics': BotAnalytics,
+  'sensor-seoquake': SensorSeoquake,
+  indexnow: IndexNowView,
+  'seo-patches': SeoPatches,
+  'ai-page-scan': AiPageScan,
 }
