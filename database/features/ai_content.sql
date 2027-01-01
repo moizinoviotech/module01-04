@@ -1,2 +1,0 @@
--- Ai Content feature tables.
--- TODO: add CREATE TABLE statements, constraints and indexes for ai_content.

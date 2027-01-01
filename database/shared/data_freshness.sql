@@ -1,2 +1,0 @@
--- Shared table definitions for `data_freshness`.
--- TODO: add CREATE TABLE statements, constraints and indexes for data_freshness.

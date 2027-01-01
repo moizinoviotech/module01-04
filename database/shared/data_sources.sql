@@ -1,2 +1,0 @@
--- Shared table definitions for `data_sources`.
--- TODO: add CREATE TABLE statements, constraints and indexes for data_sources.

@@ -1,2 +1,0 @@
--- Shared table definitions for `crawl_history`.
--- TODO: add CREATE TABLE statements, constraints and indexes for crawl_history.

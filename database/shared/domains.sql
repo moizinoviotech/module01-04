@@ -1,2 +1,0 @@
--- Shared table definitions for `domains`.
--- TODO: add CREATE TABLE statements, constraints and indexes for domains.

@@ -1,2 +1,0 @@
--- Brand Radar feature tables.
--- TODO: add CREATE TABLE statements, constraints and indexes for brand_radar.

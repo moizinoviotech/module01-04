@@ -8,6 +8,10 @@ venv/
 .mypy_cache/
 .ruff_cache/
 
+# Scratch / local only
+_tmp_*.py
+*.docx
+
 # Environment
 .env
 !.env.example

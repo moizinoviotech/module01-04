@@ -1,2 +1,0 @@
--- Site Explorer feature tables.
--- TODO: add CREATE TABLE statements, constraints and indexes for site_explorer.

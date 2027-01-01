@@ -1,2 +1,0 @@
--- Admin feature tables.
--- TODO: add CREATE TABLE statements, constraints and indexes for admin.

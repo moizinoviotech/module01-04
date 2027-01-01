@@ -1,14 +1,19 @@
-# Ahrefs Clone
+# SEO Platform — Module 01 & 02
 
-An SEO analytics platform inspired by Ahrefs, built with a FastAPI backend and a React (Vite) frontend.
+FastAPI backend + React (Vite) frontend. Delivered modules:
+
+- **Module 01 — Keyword Research** (Keywords Explorer, Strategy, Rank Tracker, Maps, GSC, Analytics, Cannibalization, AI visibility)
+- **Module 02 — Backlinks** (DR/UR crawl profile, unlinked mentions, gap, authority network, risk/outreach, reports, optional Ahrefs/DataForSEO/SerpAPI)
+
+Unavailable licensed metrics stay empty (`null` / `—`). They are never invented.
 
 ## Structure
 
-- `frontend/` – React UI (Vite)
-- `backend/` – FastAPI app, shared services and feature modules
-- `database/` – SQL schemas (shared tables + per-feature tables)
-- `tests/` – pytest suites
-- `docs/` – documentation (overview, structure, database design, data sharing, API, setup)
+- `frontend/` — Vite + React UI
+- `backend/` — FastAPI app, crawler, Module 01, Module 02
+- `database/` — crawler schema, module SQL, versioned migrations
+- `tests/` — pytest
+- `docs/` — setup, API, schema notes
 
 ## Quick start
 

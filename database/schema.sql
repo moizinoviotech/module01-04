@@ -1,14 +1,14 @@
--- Master schema entry point.
--- Load the shared tables first, then the feature-specific tables.
--- Example (psql): \i database/schema.sql is not supported directly;
--- run: python scripts/apply_schema.py  (or concatenate files in order).
+-- Master schema load order. Apply files manually (no automatic runner).
 --
 -- Order:
---   1. shared/*.sql  (users, workspaces, projects, websites, domains, urls,
---                    pages, links, crawl_history, keywords, data_sources,
---                    data_freshness)
---   2. features/*.sql (site_audit, site_explorer, backlinks,
---                      keywords_explorer, rank_tracker, content_explorer,
---                      traffic_explorer, brand_radar, web_analytics,
---                      bot_analytics, gsc_insights, local_seo, social_media,
---                      ai_content, reports, admin)
+--   1. database/shared/crawler.sql
+--   2. database/features/global_crawler.sql
+--   3. database/features/site_audit.sql
+--   4. database/features/keywords_explorer.sql
+--   5. database/features/keyword_research.sql
+--   6. database/features/rank_tracker.sql
+--   7. database/features/gsc_insights.sql
+--   8. database/features/web_analytics.sql
+--   9. database/features/local_seo.sql
+--  10. database/features/backlinks.sql
+--  11. database/migrations/001_crawler_system.sql through 012_module_02_risk_outreach.sql

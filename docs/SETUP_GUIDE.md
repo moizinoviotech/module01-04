@@ -7,20 +7,19 @@ cd backend
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-# Edit .env with your database / Supabase credentials
+# Copy .env.example to .env and add database / API credentials
 uvicorn main:app --reload --port 8000
 ```
 
 Check `http://localhost:8000/health`.
 
+Without SerpAPI, DataForSEO, Ahrefs, GSC, GA, or Gemini keys, licensed metrics stay empty. That is expected.
+
 ## Database
 
-Run the SQL files in `database/shared/` first, then `database/features/`, or use `database/schema.sql`
-as the reference for the load order. Additional migrations go in `database/migrations/`.
+Apply files in the order listed in `database/schema.sql`: `database/shared/crawler.sql`, then `database/features/`, then `database/migrations/`.
 
 ## Frontend
-
-Run the Module 01 Keyword Research workspace from the existing Vite app:
 
 ```powershell
 cd frontend
@@ -30,6 +29,8 @@ npm run dev
 
 ## Tests
 
+From the repo root (uses `pytest.ini`, `pythonpath = backend`):
+
 ```powershell
-pytest tests
+pytest
 ```

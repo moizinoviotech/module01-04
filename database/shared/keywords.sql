@@ -1,3 +1,0 @@
--- Shared keyword dictionary lives in Module 01 tables (`ke_keywords`).
--- Crawler-owned URL/page records remain in database/shared/crawler.sql.
--- See database/features/keywords_explorer.sql.

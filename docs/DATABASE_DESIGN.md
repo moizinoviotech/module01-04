@@ -1,33 +1,31 @@
 # Database Design
 
-The schema is split into **shared** tables reused across features and **feature-specific** tables.
+Apply `database/shared/crawler.sql` first, then the feature SQL files, then numbered files in `database/migrations/`.
 
-## Shared tables (`database/shared/`)
+## Shared (`database/shared/crawler.sql`)
+
+Users, projects, domains, URLs, pages, links, crawl queue, and related crawler tables live in one file. Placeholder TODO SQL files were removed.
+
+## Feature SQL (`database/features/`)
 
 | File | Purpose |
 | --- | --- |
-| `users.sql` | Application users and auth identity |
-| `workspaces.sql` | Top-level workspace / billing container |
-| `projects.sql` | Projects grouping websites |
-| `websites.sql` | Verified websites / domains owned by projects |
-| `domains.sql` | Domains, subdomains and authority metrics |
-| `urls.sql` | Discovered and normalized URLs |
-| `pages.sql` | Crawled page records |
-| `links.sql` | Internal and external link graph |
-| `crawl_history.sql` | Crawl runs and status |
-| `keywords.sql` | Shared keyword dictionary and metrics |
-| `data_sources.sql` | Origin of imported or crawled data |
-| `data_freshness.sql` | Timestamps and expiry for cached data |
+| `global_crawler.sql` | Global crawler run metadata |
+| `site_audit.sql` | Project audit crawls |
+| `keywords_explorer.sql` | `ke_*` keyword tables |
+| `keyword_research.sql` | Module 01 `kr_*` tables |
+| `rank_tracker.sql` | Rank tracker tables |
+| `gsc_insights.sql` | GSC property/query storage |
+| `web_analytics.sql` | First-party analytics |
+| `local_seo.sql` | Map rank tracker |
+| `backlinks.sql` | Module 02 rating, mention, gap, risk tables |
 
-## Feature tables (`database/features/`)
+## Migrations (`database/migrations/`)
 
-Each feature owns its tables in `database/features/<feature>.sql` (site_audit, site_explorer,
-backlinks, keywords_explorer, rank_tracker, content_explorer, traffic_explorer, brand_radar,
-web_analytics, bot_analytics, gsc_insights, local_seo, social_media, ai_content, reports, admin).
+Incremental patches `001`–`012` (crawler, Module 01 RLS/indexes, Module 02 DR/UR, unlinked mentions, gap, risk/outreach).
 
 ## Conventions
 
-- Use UUID primary keys and `created_at` / `updated_at` timestamps.
-- Reference shared tables via foreign keys instead of duplicating data.
-- Add indexes in `database/indexes/`, functions in `database/functions/` and RLS policies in `database/policies/`.
-- Apply incremental changes through `database/migrations/`.
+- UUID primary keys and `created_at` / `updated_at`
+- Licensed third-party scores stay NULL unless a licensed provider writes them
+- Do not invent Google volume, CPC, rank, DR, or UR in application code
